@@ -74,6 +74,17 @@ python -m unittest discover -s tests -v
 
 The 2026-27 policy scope, exclusions, and modelling assumptions are documented in `BUDGET_2026_NOTES.md`.
 
+## Results experience
+
+Development on `codex/results-story-v1` starts from the pre-Quick-Model application and keeps the detailed modelling engine intact while simplifying how results are presented.
+
+1. **Interactive deterministic comparison:** compare the current base plan with an adjusted deterministic path using discrete household retirement-timing, current-spending, retirement-spending and net-after-inflation return points. The base inputs are not mutated, linked pension-start ages remain linked, and separately configured pension-start ages remain independent. Equal-height comparison cards place the change prominently on the right, while the chart legend is centred below the plot.
+2. **Four-part planning workspace:** Current Position, Your Plan, Scenario and Model Settings cards open focused content near the top of the sidebar. Person inputs are grouped into aligned name/age, balance/cost-base and income/cap rows.
+3. **Three primary projection views:** Deterministic, Monte Carlo, and Income / Spending / Net Cash Flow remain in the main client results area. The cash-flow view separates employment income, investment income and withdrawals, spending, and taxation. Its net line is calculated before savings and investment allocations, so it represents the amount available for allocation rather than being forced close to zero. Lifecycle labels use lightweight borderless styling consistently across the main charts.
+4. **AI layer (future):** planned capabilities include structured result explanations, a result-aware chatbot, draft client reports, and optional advertising or educational-content drafts. The financial model remains the calculation source of truth, and all externally shared content requires privacy controls, advice-boundary checks and human review.
+
+See [RESULTS_AND_AI_ROADMAP.md](RESULTS_AND_AI_ROADMAP.md) for chart definitions, review checks and the staged AI roadmap.
+
 ---
 
 ## 🌏 Language Support

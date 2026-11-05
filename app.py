@@ -14,9 +14,11 @@ from debt_analysis import (
     build_debt_strategy_comparison_df,
 )
 from charts import (
+    create_deterministic_what_if_chart,
     create_deterministic_wealth_chart_comparison,
     create_failure_probability_chart,
     create_histogram,
+    create_income_spending_cashflow_chart,
     create_income_vs_spending_chart,
     create_median_wealth_comparison_chart,
     create_percentile_paths_chart,
@@ -46,6 +48,11 @@ from model import (
 )
 from module_config import MODULE_DEFAULTS, MODULE_LABELS, active_module_names, apply_module_scope
 from pdf_report import CHART_LABELS, PDF_CHART_KEYS, build_pdf_report_bytes
+from results_story import (
+    build_deterministic_what_if_frame,
+    build_deterministic_what_if_inputs,
+    summarise_deterministic_what_if,
+)
 from strategy_analysis import (
     STRATEGY_PROFILES,
     apply_strategy_profile,
@@ -127,6 +134,126 @@ def inject_jbwere_styles():
         [data-testid="stSidebar"] {
             background: var(--jbw-mist);
             border-right: 1px solid var(--jbw-grid);
+            min-width: 480px;
+            max-width: 480px;
+        }
+
+        [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {
+            gap: 0.55rem;
+        }
+
+        [data-testid="stSidebar"] hr {
+            margin: 0.35rem 0;
+        }
+
+        .compact-app-header {
+            margin: 0.1rem 0 0.7rem;
+        }
+
+        .compact-app-header h1 {
+            border: 0;
+            font-size: clamp(1.65rem, 3vw, 2.35rem);
+            margin: 0;
+            padding: 0;
+        }
+
+        .compact-app-header p {
+            color: var(--jbw-muted);
+            margin: 0.25rem 0 0;
+        }
+
+        .st-key-input_stage_cards button {
+            min-height: 6.9rem !important;
+            border-radius: 10px !important;
+            padding: 0.9rem 1rem;
+            white-space: pre-line;
+            align-items: flex-start;
+            justify-content: flex-start;
+            text-align: left;
+            border: 1px solid #CFDCE3;
+            box-shadow: 0 4px 14px rgba(0, 32, 91, 0.06);
+            transition: transform 120ms ease, box-shadow 120ms ease, border-color 120ms ease;
+        }
+
+        .st-key-input_stage_cards button p {
+            font-size: 12px;
+            line-height: 1.5;
+            font-weight: 400;
+            letter-spacing: 0;
+            text-align: left !important;
+            width: 100%;
+            margin: 0;
+        }
+
+        .st-key-input_stage_cards button > div,
+        .st-key-input_stage_cards button span,
+        .st-key-input_stage_cards button [data-testid="stMarkdownContainer"] {
+            width: 100%;
+        }
+
+        .st-key-input_stage_cards button p > strong:first-child {
+            display: inline-block;
+            margin-bottom: 0.2rem;
+            font-size: 16px;
+            line-height: 1.2;
+            font-weight: 650;
+            letter-spacing: -0.015em;
+        }
+
+        .st-key-input_stage_cards button p > strong:last-child:not(:first-child) {
+            display: inline-block;
+            margin-top: 0.1rem;
+            font-size: 13px;
+            line-height: 1.25;
+            font-weight: 650;
+            letter-spacing: -0.005em;
+        }
+
+        .st-key-input_stage_cards button:hover {
+            transform: translateY(-1px);
+            border-color: var(--jbw-blue);
+            box-shadow: 0 7px 18px rgba(0, 32, 91, 0.10);
+        }
+
+        .st-key-input_stage_cards button[kind="secondary"] {
+            background: #FFFFFF !important;
+            color: var(--jbw-ink) !important;
+        }
+
+        .st-key-input_stage_cards button[kind="primary"] {
+            background: linear-gradient(145deg, var(--jbw-navy), #123B73) !important;
+            border-color: var(--jbw-navy) !important;
+        }
+
+        .st-key-sidebar_input_editor [data-testid="stForm"]
+        [data-testid="stHorizontalBlock"] [data-testid="stColumn"]
+        label[data-testid="stWidgetLabel"] {
+            min-height: 2.55rem;
+            display: flex;
+            align-items: flex-end;
+        }
+
+        .st-key-sidebar_input_editor [data-testid="stForm"]
+        [data-testid="stHorizontalBlock"] [data-testid="stColumn"]
+        label[data-testid="stWidgetLabel"] p {
+            line-height: 1.25;
+        }
+
+        .st-key-sidebar_input_editor [data-testid="stForm"]
+        [data-testid="stVerticalBlock"] {
+            gap: 0.7rem;
+        }
+
+        .st-key-sidebar_input_editor [data-testid="stForm"]
+        [data-testid="stHorizontalBlock"] {
+            gap: 0.7rem;
+        }
+
+        @media (max-width: 900px) {
+            [data-testid="stSidebar"] {
+                min-width: min(480px, 92vw);
+                max-width: min(480px, 92vw);
+            }
         }
 
         h1, h2, h3, h4, h5, h6 {
@@ -149,6 +276,56 @@ def inject_jbwere_styles():
 
         [data-testid="stMetricLabel"], [data-testid="stMetricValue"] {
             color: var(--jbw-deep-navy);
+        }
+
+        .det-comparison-card {
+            min-height: 8.6rem;
+            height: 100%;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) auto;
+            align-items: center;
+            gap: 1rem;
+            background: var(--jbw-sky);
+            border-top: 3px solid var(--jbw-navy);
+            border-radius: 0 0 8px 8px;
+            padding: 1rem 1.15rem;
+        }
+
+        .det-comparison-card__label {
+            color: var(--jbw-deep-navy);
+            font-size: 0.95rem;
+            line-height: 1.25;
+            margin-bottom: 0.45rem;
+        }
+
+        .det-comparison-card__value {
+            color: var(--jbw-deep-navy);
+            font-size: 1.55rem;
+            font-weight: 650;
+            line-height: 1.1;
+            white-space: nowrap;
+        }
+
+        .det-comparison-card__delta {
+            color: #087A3E;
+            font-size: 1.45rem;
+            font-weight: 700;
+            line-height: 1;
+            white-space: nowrap;
+            text-align: right;
+        }
+
+        .det-comparison-card__delta.is-negative {
+            color: #B42318;
+        }
+
+        .det-comparison-card__reference {
+            color: #667784;
+            font-size: 0.78rem;
+            font-weight: 600;
+            letter-spacing: 0.05em;
+            text-transform: uppercase;
+            white-space: nowrap;
         }
 
         .stButton > button,
@@ -721,6 +898,29 @@ def percentage_text_input(label, value, key, decimals=0, help_text=None):
         help=help_text,
     )
     return parse_formatted_number(raw_value, is_percentage=True)
+
+
+def percentage_number_input(
+    label,
+    value,
+    key,
+    help_text=None,
+    min_percent=-20.0,
+    max_percent=100.0,
+    decimals=None,
+):
+    """Render an editable percentage with native +/- controls in 0.5% steps."""
+    percent_value = st.number_input(
+        f"{label} (%)",
+        min_value=float(min_percent),
+        max_value=float(max_percent),
+        value=min(max(round(float(value) * 100.0, 1), float(min_percent)), float(max_percent)),
+        step=0.5,
+        format="%.1f",
+        key=key,
+        help=help_text,
+    )
+    return float(percent_value) / 100.0
 
 
 # ============================================================
@@ -1583,6 +1783,179 @@ def run_scenario_cached(scenario_inputs, random_seed, cache_version="performance
     }
 
 
+@st.cache_data(show_spinner=False, max_entries=40)
+def run_deterministic_what_if_cached(scenario_inputs, cache_version="results_story_v1"):
+    return run_deterministic_projection(scenario_inputs)
+
+
+def render_deterministic_what_if(selected_result, display_det_df, value_mode, widget_scope):
+    inputs = selected_result["inputs"]
+    base_current_spending = float(inputs["annual_living_expenses"])
+    base_retirement_spending = float(inputs["retirement_spending"])
+
+    st.subheader(t("Deterministic plan comparison", "确定性规划比较"))
+    st.caption(t(
+        "Compare the current base plan with an adjusted deterministic path. Expand the assumptions only when you want to explore a change.",
+        "将当前基准方案与调整后的确定性路径进行比较。仅在需要探索变化时展开假设。",
+    ))
+
+    shift_key = f"det_what_if_shift_{widget_scope}"
+    current_spending_key = f"det_what_if_current_spending_{widget_scope}"
+    spending_key = f"det_what_if_spending_{widget_scope}"
+    return_key = f"det_what_if_return_{widget_scope}"
+
+    def reset_controls():
+        st.session_state[shift_key] = 0
+        st.session_state[current_spending_key] = int(round(base_current_spending / 1000.0) * 1000)
+        st.session_state[spending_key] = int(round(base_retirement_spending / 1000.0) * 1000)
+        st.session_state[return_key] = 0.0
+
+    def spending_points(base_value):
+        return sorted({
+            max(int(round(base_value * factor / 1000.0) * 1000), 0)
+            for factor in (0.75, 0.90, 1.00, 1.10, 1.25)
+        })
+
+    current_spending_options = spending_points(base_current_spending)
+    retirement_spending_options = spending_points(base_retirement_spending)
+    current_spending_default = int(round(base_current_spending / 1000.0) * 1000)
+    retirement_spending_default = int(round(base_retirement_spending / 1000.0) * 1000)
+
+    with st.expander(t("Adjust deterministic assumptions", "调整确定性假设"), expanded=False):
+        retirement_shift = st.segmented_control(
+            t("Household retirement timing", "家庭退休时间"),
+            options=[-3, 0, 3],
+            format_func=lambda value: {
+                -3: t("3 years earlier", "提前 3 年"),
+                0: t("Base timing", "基准时间"),
+                3: t("3 years later", "推迟 3 年"),
+            }[value],
+            default=0,
+            key=shift_key,
+            width="stretch",
+        )
+        current_spending = st.select_slider(
+            t("Annual current spending", "当前年度支出"),
+            options=current_spending_options,
+            value=current_spending_default,
+            format_func=lambda value: f"${value:,.0f}",
+            key=current_spending_key,
+        )
+        retirement_spending = st.select_slider(
+            t("Annual retirement spending", "退休年度支出"),
+            options=retirement_spending_options,
+            value=retirement_spending_default,
+            format_func=lambda value: f"${value:,.0f}",
+            key=spending_key,
+        )
+        net_return_delta_pct = st.select_slider(
+            t("Net return after inflation change", "扣除通胀后的净回报变化"),
+            options=[-2.0, -1.0, 0.0, 1.0, 2.0],
+            value=0.0,
+            format_func=lambda value: f"{value:+.1f}%",
+            key=return_key,
+        )
+
+        st.button(
+            t("Reset to base plan", "恢复基准方案"),
+            icon=":material/refresh:",
+            on_click=reset_controls,
+            key=f"det_what_if_reset_{widget_scope}",
+            width="stretch",
+        )
+
+    adjusted_inputs = build_deterministic_what_if_inputs(
+        inputs,
+        retirement_year_shift=retirement_shift or 0,
+        current_spending=current_spending,
+        retirement_spending=retirement_spending,
+        investment_return_delta=net_return_delta_pct / 100.0,
+    )
+    adjusted_det_df = run_deterministic_what_if_cached(adjusted_inputs)
+    display_adjusted_det_df = convert_det_df_for_value_mode(adjusted_det_df, adjusted_inputs, value_mode)
+    summary = summarise_deterministic_what_if(
+        display_det_df,
+        display_adjusted_det_df,
+        inputs,
+        adjusted_inputs,
+    )
+
+    with st.container(border=True):
+        direction = t("more", "增加") if summary["final_wealth_delta"] >= 0 else t("less", "减少")
+        st.markdown(
+            t(
+                f"**At the end of the projection, the adjusted plan has ${abs(summary['final_wealth_delta']):,.0f} {direction} wealth than the base plan.**",
+                f"**预测期末，调整方案的财富比基准方案{direction} ${abs(summary['final_wealth_delta']):,.0f}。**",
+            )
+        )
+        def render_comparison_card(column, label, value, delta=None, help_text=None):
+            if delta is None:
+                comparison_html = (
+                    f'<div class="det-comparison-card__reference">{t("Reference", "基准")}</div>'
+                )
+            else:
+                delta_class = " is-negative" if delta < 0 else ""
+                arrow = "↓" if delta < 0 else "↑"
+                comparison_html = (
+                    f'<div class="det-comparison-card__delta{delta_class}">'
+                    f'{arrow}&nbsp;${delta:+,.0f}</div>'
+                )
+            title_attribute = f' title="{help_text}"' if help_text else ""
+            column.markdown(
+                f"""
+                <div class="det-comparison-card"{title_attribute}>
+                    <div>
+                        <div class="det-comparison-card__label">{label}</div>
+                        <div class="det-comparison-card__value">${value:,.0f}</div>
+                    </div>
+                    {comparison_html}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        result_col1, result_col2, result_col3 = st.columns(3, gap="medium")
+        render_comparison_card(
+            result_col1,
+            t("Adjusted final wealth", "调整方案期末财富"),
+            summary["adjusted_final_wealth"],
+            summary["final_wealth_delta"],
+        )
+        render_comparison_card(
+            result_col2,
+            t("Base final wealth", "基准方案期末财富"),
+            summary["baseline_final_wealth"],
+        )
+        render_comparison_card(
+            result_col3,
+            t("Wealth at adjusted retirement", "调整后退休时财富"),
+            summary["adjusted_retirement_wealth"],
+            summary["retirement_wealth_delta"],
+            t(
+                f"Adjusted household retirement year: FY{summary['adjusted_retirement_year']}",
+                f"调整后的家庭退休年度：FY{summary['adjusted_retirement_year']}",
+            ),
+        )
+
+        comparison_df = build_deterministic_what_if_frame(
+            display_det_df,
+            display_adjusted_det_df,
+            baseline_label=t("Base plan", "基准方案"),
+            adjusted_label=t("Adjusted plan", "调整方案"),
+        )
+        comparison_fig = create_deterministic_what_if_chart(
+            comparison_df,
+            adjusted_inputs,
+            t("Base plan vs adjusted plan", "基准方案与调整方案"),
+            composition_df=display_adjusted_det_df,
+        )
+        st.plotly_chart(
+            comparison_fig,
+            width="stretch",
+            key=f"deterministic_what_if_chart_{widget_scope}",
+        )
+
+
 def render_light_input_badges(base_inputs):
     high_risk_messages = []
     if base_inputs["inflation_rate"] > 0.08:
@@ -2007,6 +2380,10 @@ def apply_preset_values(preset_name, preset_map):
         st.session_state.cgt_discount_rate = preset_values["cgt_discount_rate"]
 
 
+def mark_assumption_settings_custom():
+    st.session_state.assumption_preset = "Custom"
+
+
 # ============================================================
 # SECTION: SESSION NORMALISATION
 # ============================================================
@@ -2016,7 +2393,9 @@ st.session_state.preset_table_df = ensure_valid_preset_table_df(
 )
 
 if "active_input_section" not in st.session_state:
-    st.session_state.active_input_section = "projection"
+    st.session_state.active_input_section = "person1"
+if "active_input_stage" not in st.session_state:
+    st.session_state.active_input_stage = "current_position"
 
 
 # ============================================================
@@ -2166,7 +2545,12 @@ with st.sidebar:
         t("Language", "语言"),
         options=[LANGUAGE_EN, LANGUAGE_CN],
         key="ui_language",
+        horizontal=True,
     )
+
+    # This container is populated after the four-stage navigation has been
+    # resolved, but it stays here visually: directly below language choice.
+    input_editor_slot = st.container(key="sidebar_input_editor")
 
     if st.button(
         t("Clear This Session", "清空本次会话"),
@@ -2199,6 +2583,7 @@ with st.sidebar:
         t("View Mode", "视图模式"),
         options=[view_mode_labels[option] for option in view_mode_options],
         index=view_mode_options.index(stored_view_mode),
+        horizontal=True,
     )
     view_mode = view_mode_options[
         [view_mode_labels[option] for option in view_mode_options].index(view_mode_label)
@@ -2260,6 +2645,7 @@ with st.sidebar:
         t("Value Display", "数值显示"),
         options=["Future Value", "Present Value"],
         index=0 if st.session_state.value_mode == "Future Value" else 1,
+        horizontal=True,
         format_func=lambda option: {
             "Future Value": t("Future Value", "终值"),
             "Present Value": t("Present Value", "现值"),
@@ -2275,6 +2661,7 @@ with st.sidebar:
         t("Workspace", "工作区"),
         options=workspace_options,
         index=0 if st.session_state.workspace_mode == "Edit Inputs" else 1,
+        horizontal=True,
         format_func=lambda option: {
             "Edit Inputs": t("Edit Inputs", "编辑输入"),
             "View Results": t("View Results", "查看结果"),
@@ -2329,6 +2716,7 @@ with st.sidebar:
         t("Scenario Mode", "情景模式"),
         options=[scenario_mode_labels[option] for option in scenario_mode_options],
         index=scenario_mode_options.index(stored_scenario_mode),
+        horizontal=True,
     )
     scenario_mode = scenario_mode_options[
         [scenario_mode_labels[option] for option in scenario_mode_options].index(scenario_mode_label)
@@ -2340,6 +2728,7 @@ with st.sidebar:
         t("Simulation Depth", "模拟深度"),
         options=simulation_depth_options,
         index=simulation_depth_options.index(st.session_state.get("simulation_depth", "Standard")),
+        horizontal=True,
         format_func=lambda option: {
             "Fast": t("Fast", "快速"),
             "Standard": t("Standard", "标准"),
@@ -2356,6 +2745,26 @@ with st.sidebar:
     st.session_state.number_of_simulations = number_of_simulations
     st.caption(t(f"Monte Carlo simulations: {number_of_simulations:,}", f"蒙特卡洛模拟次数：{number_of_simulations:,}"))
 
+    def sync_assumption_preset():
+        selected_name = st.session_state.get("assumption_preset", "Base Case")
+        if selected_name != "Custom":
+            apply_preset_values(
+                selected_name,
+                preset_table_to_dict(st.session_state.preset_table_df),
+            )
+            for field_name in [
+                "super_income_return_mean",
+                "super_income_return_std",
+                "super_capital_return_mean",
+                "super_capital_return_std",
+                "non_super_income_return_mean",
+                "non_super_income_return_std",
+                "non_super_capital_return_mean",
+                "non_super_capital_return_std",
+                "inflation_rate",
+            ]:
+                st.session_state.pop(f"{field_name}_step_input", None)
+
     preset_choice = st.selectbox(
         t("Assumption Preset", "假设预设"),
         options=["Conservative", "Base Case", "Optimistic", "Custom"],
@@ -2367,6 +2776,7 @@ with st.sidebar:
         }[option],
         key="assumption_preset",
         disabled=(scenario_mode != "Single Scenario"),
+        on_change=sync_assumption_preset,
     )
 
     if is_one_person_mode:
@@ -2509,38 +2919,82 @@ if delete_button:
         st.rerun()
 
 
-st.title(t("Retirement Modelling Suite (Australia)", "退休建模工具（澳大利亚）"))
-st.subheader(t("Superannuation • Tax • CGT • Debt • Retirement Cashflow Modelling", "养老金 • 税务 • 资本利得税 • 债务 • 退休现金流建模"))
-st.caption(
+st.markdown(
     t(
-        "A professional financial modelling tool for analysing retirement outcomes, superannuation, tax, asset drawdown and debt strategies under Australian rules.",
-        "一个用于分析澳大利亚退休结果、养老金、税务、资产提取及债务策略的专业金融建模工具。"
-    )
+        """<div class="compact-app-header"><h1>Retirement Model</h1><p>Australian retirement projections · Modelling only, not personal advice</p></div>""",
+        """<div class="compact-app-header"><h1>退休规划模型</h1><p>澳大利亚退休预测 · 仅用于建模，不构成个人财务建议</p></div>""",
+    ),
+    unsafe_allow_html=True,
 )
-st.warning(
-    t(
-        "This tool is for modelling and educational purposes only. It does not constitute personal financial advice. Results are based on assumptions and may not reflect actual outcomes.",
-        "本工具仅用于建模和学习展示，不构成个人财务建议。结果基于假设，未必反映实际结果。"
-    )
-)
-with st.container(border=True):
-    st.markdown(
-        t(
-            """### Overview
-Use this tool to model retirement sustainability, super accumulation to pension transitions, Transfer Balance Cap constraints, tax impacts, asset drawdown order, and alternative debt repayment or cash-surplus strategies.""",
-            """### 概览
-本工具可用于建模退休可持续性、养老金从积累阶段转入退休金阶段、Transfer Balance Cap 限制、不同情景下的税务影响、资产提取顺序，以及不同债务偿还或现金盈余分配策略。"""
-        )
-    )
 
-active_modules_display = active_module_names(st.session_state, is_chinese=is_cn())
-with st.container(border=True):
-    st.markdown(f"### {t('Active client scope', '当前客户范围')}")
-    st.write(" · ".join(active_modules_display) if active_modules_display else t("Core household cashflow only", "仅核心家庭现金流"))
-    st.caption(t(
-        "Use Client Modules in the sidebar to include or remove optional parts of the model.",
-        "可在侧边栏的“客户模块”中加入或移除可选模型部分。",
+stage_defaults = {
+    "current_position": "person1",
+    "your_plan": "projection",
+    "scenario": "simulation",
+    "model_settings": "returns",
+}
+active_input_stage = st.session_state.get("active_input_stage", "current_position")
+if active_input_stage not in stage_defaults:
+    active_input_stage = "current_position"
+    st.session_state.active_input_stage = active_input_stage
+
+
+def select_input_stage(stage_key):
+    st.session_state.active_input_stage = stage_key
+    st.session_state.active_input_section = stage_defaults[stage_key]
+
+
+household_count_label = t("One person", "单人") if is_one_person_mode else t("Two people", "双人")
+household_income = person1_annual_income + (0 if is_one_person_mode else person2_annual_income)
+retirement_age_summary = (
+    f"{person1_retirement_age}"
+    if is_one_person_mode
+    else f"{person1_retirement_age} / {person2_retirement_age}"
+)
+stage_cards = [
+    (
+        "current_position",
+        t("Step 1 · Current Position", "第 1 步 · 当前状况"),
+        household_count_label,
+        t(f"${household_income:,.0f} income", f"收入 ${household_income:,.0f}"),
+    ),
+    (
+        "your_plan",
+        t("Step 2 · Your Plan", "第 2 步 · 你的规划"),
+        t(f"Retire at {retirement_age_summary}", f"{retirement_age_summary} 岁退休"),
+        t(f"${retirement_spending:,.0f} p.a.", f"每年 ${retirement_spending:,.0f}"),
+    ),
+    (
+        "scenario",
+        t("Step 3 · Scenario", "第 3 步 · 情景"),
+        preset_choice,
+        t(f"{simulation_depth} simulation", f"{simulation_depth} 模拟"),
+    ),
+    (
+        "model_settings",
+        t("Step 4 · Model Settings", "第 4 步 · 模型设置"),
+        t(f"Inflation {inflation_rate:.1%}", f"通胀 {inflation_rate:.1%}"),
+        t("Returns & controls", "回报与控制"),
+    ),
+]
+if run_button:
+    st.info(t(
+        "Running deterministic and Monte Carlo projections…",
+        "正在运行确定性预测和蒙特卡洛模拟……",
     ))
+else:
+    with st.container(key="input_stage_cards"):
+        stage_columns = st.columns(4)
+        for column, (stage_key, stage_title, stage_primary, stage_secondary) in zip(stage_columns, stage_cards):
+            with column:
+                st.button(
+                    f"**{stage_title}**  \n{stage_primary}  \n**{stage_secondary}**",
+                    key=f"input_stage_{stage_key}",
+                    type="primary" if active_input_stage == stage_key else "secondary",
+                    on_click=select_input_stage,
+                    args=(stage_key,),
+                    width="stretch",
+                )
 
 
 # ============================================================
@@ -2593,10 +3047,7 @@ if show_assumption_panel:
         preset_table_df = st.session_state.preset_table_df.copy()
         runtime_presets = preset_table_to_dict(st.session_state.preset_table_df)
 else:
-    st.caption(t(
-        "Assumption Settings Panel is hidden for faster editing. Enable it in the sidebar when you need to edit preset assumptions.",
-        "为提升输入速度，假设设置面板已隐藏。需要编辑预设假设时，可在侧边栏打开。",
-    ))
+    pass
 
 # ============================================================
 # SECTION: MAIN INPUT NAVIGATION
@@ -2669,25 +3120,33 @@ legacy_section_map = {
 current_section_key = st.session_state.get("active_input_section", "projection")
 current_section_key = legacy_section_map.get(current_section_key, current_section_key)
 
-if current_section_key not in section_keys:
-    current_section_key = "projection"
-if is_one_person_mode and current_section_key == "person2":
-    current_section_key = "household"
+stage_section_keys = {
+    "current_position": ["person1", "person2", "household", "property_trust", "trust", "investment_debt"],
+    "your_plan": ["projection", "contributions", "cash_surplus", "report"],
+    "scenario": ["simulation"],
+    "model_settings": ["returns"],
+}
+available_stage_sections = [
+    key for key in stage_section_keys[active_input_stage]
+    if key in section_keys
+]
+if current_section_key not in available_stage_sections:
+    current_section_key = available_stage_sections[0]
 
-selected_section_label = st.segmented_control(
-    t("Input Section", "输入区"),
-    options=[section_labels[k] for k in section_keys],
-    selection_mode="single",
-    default=section_labels[current_section_key],
-    key="active_input_section_segmented",
-)
+with input_editor_slot:
+    st.divider()
+    st.markdown(f"### {dict((key, title) for key, title, _, _ in stage_cards)[active_input_stage]}")
+    st.caption(t("Choose a detail area, edit it below, then apply the inputs.", "选择一个详细区域，在下方编辑后应用输入。"))
+    active_input_section = st.selectbox(
+        t("Detail area", "详细区域"),
+        options=available_stage_sections,
+        index=available_stage_sections.index(current_section_key),
+        format_func=lambda key: section_labels[key],
+        key=f"active_input_section_picker_{active_input_stage}",
+    )
+st.session_state.active_input_section = active_input_section
 
-active_input_section = next(
-    k for k in section_keys
-    if section_labels[k] == selected_section_label
-)
-
-with st.form("input_editor_form", clear_on_submit=False):
+with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
     if active_input_section == "report":
         st.subheader(t("Report", "报告"))
         report_title = st.text_input(
@@ -2696,26 +3155,6 @@ with st.form("input_editor_form", clear_on_submit=False):
             key="report_title_input",
             help=t("Used in exports and saved result documentation.", "用于导出文件和已保存结果说明。"),
         )
-
-        st.subheader(t("Names", "姓名"))
-        name_col1, name_col2 = st.columns(2)
-        with name_col1:
-            person1_name = st.text_input(
-                t("Person 1 Name (Optional)", "人物 1 姓名（可选）"),
-                value=st.session_state.person1_name,
-                key="person1_name_input",
-                help=t("Optional display name used in charts and tables.", "用于图表和表格中的可选显示名称。"),
-            )
-        with name_col2:
-            person2_name = st.text_input(
-                t("Person 2 Name (Optional)", "人物 2 姓名（可选）"),
-                value=st.session_state.person2_name,
-                key="person2_name_input",
-                disabled=is_one_person_mode,
-                help=t("Optional display name used in charts and tables.", "用于图表和表格中的可选显示名称。"),
-            )
-            if is_one_person_mode:
-                person2_name = ""
 
     elif active_input_section == "projection":
         st.subheader(t("Projection Timing", "预测时间设置"))
@@ -2763,154 +3202,204 @@ with st.form("input_editor_form", clear_on_submit=False):
                 else:
                     retirement_spending_trigger = "Either Retired"
 
+        st.divider()
+        st.subheader(t("Retirement Targets", "退休目标"))
+        retirement_columns = st.columns(1 if is_one_person_mode else 2)
+        with retirement_columns[0]:
+            st.markdown(f"#### {t('Person 1', '人物 1')}")
+            person1_retirement_age = st.number_input(
+                t("Target Retirement Age", "目标退休年龄"),
+                min_value=18,
+                max_value=100,
+                value=min(max(int(st.session_state.person1_retirement_age), 18), 100),
+                step=1,
+                key="person1_retirement_age_plan_input",
+                help=t(
+                    "Employment income stops at this age. Enter an age below current age if already retired.",
+                    "工作收入会在此年龄停止。如已经退休，可输入低于当前年龄的数值。",
+                ),
+            )
+            person1_pension_start_age = st.number_input(
+                t("Pension Start Age", "Pension 开始年龄"),
+                min_value=18,
+                max_value=100,
+                value=min(max(int(st.session_state.person1_pension_start_age), 18), 100),
+                step=1,
+                key="person1_pension_start_age_plan_input",
+                help=t(
+                    "Age when accumulation super starts transferring into pension phase in the model.",
+                    "模型中 accumulation super 开始转入 pension 阶段的年龄。",
+                ),
+            )
+        if not is_one_person_mode:
+            with retirement_columns[1]:
+                st.markdown(f"#### {t('Person 2', '人物 2')}")
+                person2_retirement_age = st.number_input(
+                    t("Target Retirement Age", "目标退休年龄"),
+                    min_value=18,
+                    max_value=100,
+                    value=min(max(int(st.session_state.person2_retirement_age), 18), 100),
+                    step=1,
+                    key="person2_retirement_age_plan_input",
+                    help=t(
+                        "Employment income stops at this age. Enter an age below current age if already retired.",
+                        "工作收入会在此年龄停止。如已经退休，可输入低于当前年龄的数值。",
+                    ),
+                )
+                person2_pension_start_age = st.number_input(
+                    t("Pension Start Age", "Pension 开始年龄"),
+                    min_value=18,
+                    max_value=100,
+                    value=min(max(int(st.session_state.person2_pension_start_age), 18), 100),
+                    step=1,
+                    key="person2_pension_start_age_plan_input",
+                    help=t(
+                        "Age when accumulation super starts transferring into pension phase in the model.",
+                        "模型中 accumulation super 开始转入 pension 阶段的年龄。",
+                    ),
+                )
+
     elif active_input_section == "person1":
         st.subheader(t("Person 1", "人物 1"))
-        p1a, p1b, p1c = st.columns(3)
-        with p1a:
+        p1_name_col, p1_age_col = st.columns(2)
+        with p1_name_col:
+            person1_name = st.text_input(
+                t("Name (Optional)", "姓名（可选）"),
+                value=st.session_state.person1_name,
+                key="person1_name_input",
+                help=t("Optional display name used in charts and tables.", "用于图表和表格中的可选显示名称。"),
+            )
+        with p1_age_col:
             person1_current_age = st.number_input(
-                t("Person 1 Current Age", "人物 1 当前年龄"),
+                t("Current Age", "当前年龄"),
                 min_value=18,
                 max_value=100,
                 value=min(max(int(st.session_state.person1_current_age), 18), 100),
                 step=1,
                 help=t("Current age at the start of the projection.", "预测开始时的当前年龄。"),
             )
-            if module_super_enabled:
+
+        if module_super_enabled:
+            p1_accum_balance_col, p1_accum_cost_col = st.columns(2)
+            with p1_accum_balance_col:
                 person1_accum_super_balance = currency_text_input(
-                    t("Person 1 Accumulation Super Balance", "人物 1 累积型养老金余额"),
+                    t("Accumulation Balance", "Accumulation 余额"),
                     st.session_state.person1_accum_super_balance,
                     "person1_accum_super_balance_input",
                     help_text=t("Opening accumulation super balance.", "期初 accumulation super 余额。"),
                 )
-            if module_pension_enabled:
+            with p1_accum_cost_col:
+                person1_accum_super_cost_base = currency_text_input(
+                    t("Accumulation Cost Base", "Accumulation 成本基础"),
+                    st.session_state.person1_accum_super_cost_base,
+                    "person1_accum_super_cost_base_input",
+                    help_text=t("Cost base used for super withdrawal CGT approximation in accumulation phase.", "用于 accumulation 阶段提取 CGT 近似计算的成本基础。"),
+                )
+
+        if module_pension_enabled:
+            p1_pension_balance_col, p1_pension_cost_col = st.columns(2)
+            with p1_pension_balance_col:
                 person1_pension_super_balance = currency_text_input(
-                    t("Person 1 Pension Super Balance", "人物 1 养老金阶段余额"),
+                    t("Pension Balance", "Pension 余额"),
                     st.session_state.person1_pension_super_balance,
                     "person1_pension_super_balance_input",
                     help_text=t("Opening pension super balance.", "期初 pension super 余额。"),
                 )
-        with p1b:
-            person1_retirement_age = st.number_input(
-                t("Person 1 Retirement Age", "人物 1 退休年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person1_retirement_age), 18), 100),
-                step=1,
-                help=t(
-                    "Enter an age below current age for a client who is already retired at the projection start.",
-                    "如客户在预测开始时已经退休，可输入低于当前年龄的退休年龄。",
-                ),
-            )
-            if module_super_enabled:
-                person1_accum_super_cost_base = currency_text_input(
-                t("Person 1 Accumulation Super Cost Base", "人物 1 累积型养老金成本基础"),
-                st.session_state.person1_accum_super_cost_base,
-                "person1_accum_super_cost_base_input",
-                help_text=t("Cost base used for super withdrawal CGT approximation in accumulation phase.", "用于 accumulation 阶段提取 CGT 近似计算的成本基础。"),
-            )
-            if module_pension_enabled:
+            with p1_pension_cost_col:
                 person1_pension_super_cost_base = currency_text_input(
-                t("Person 1 Pension Super Cost Base", "人物 1 养老金阶段成本基础"),
-                st.session_state.person1_pension_super_cost_base,
-                "person1_pension_super_cost_base_input",
-                help_text=t("Cost base carried inside the pension pool for internal tracking.", "用于 pension 池内部追踪的成本基础。"),
-            )
-        with p1c:
-            if module_pension_enabled:
-                person1_pension_start_age = st.number_input(
-                t("Person 1 Pension Start Age", "人物 1 养老金开始年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person1_pension_start_age), 18), 100),
-                step=1,
-            )
-                person1_transfer_balance_cap = currency_text_input(
-                t("Person 1 Transfer Balance Cap", "人物 1 转移余额上限"),
-                st.session_state.person1_transfer_balance_cap,
-                "person1_transfer_balance_cap_input",
-                help_text=t("Transfer Balance Cap used when moving accumulation super to pension.", "accumulation 转 pension 时使用的 Transfer Balance Cap。"),
-            )
+                    t("Pension Cost Base", "Pension 成本基础"),
+                    st.session_state.person1_pension_super_cost_base,
+                    "person1_pension_super_cost_base_input",
+                    help_text=t("Cost base carried inside the pension pool for internal tracking.", "用于 pension 池内部追踪的成本基础。"),
+                )
+
+        p1_income_col, p1_cap_col = st.columns(2)
+        with p1_income_col:
             person1_annual_income = currency_text_input(
-                t("Person 1 Annual Income", "人物 1 年收入"),
+                t("Annual Income", "年收入"),
                 st.session_state.person1_annual_income,
                 "person1_annual_income_input",
                 help_text=t("Gross annual employment income while still working.", "仍在工作时的税前年收入。"),
             )
+        with p1_cap_col:
+            if module_pension_enabled:
+                person1_transfer_balance_cap = currency_text_input(
+                    t("Transfer Balance Cap", "转移余额上限"),
+                    st.session_state.person1_transfer_balance_cap,
+                    "person1_transfer_balance_cap_input",
+                    help_text=t("Transfer Balance Cap used when moving accumulation super to pension.", "accumulation 转 pension 时使用的 Transfer Balance Cap。"),
+                )
 
     elif active_input_section == "person2":
         st.subheader(t("Person 2", "人物 2"))
-        p2a, p2b, p2c = st.columns(3)
-        with p2a:
+        p2_name_col, p2_age_col = st.columns(2)
+        with p2_name_col:
+            person2_name = st.text_input(
+                t("Name (Optional)", "姓名（可选）"),
+                value=st.session_state.person2_name,
+                key="person2_name_input",
+                help=t("Optional display name used in charts and tables.", "用于图表和表格中的可选显示名称。"),
+            )
+        with p2_age_col:
             person2_current_age = st.number_input(
-                t("Person 2 Current Age", "人物 2 当前年龄"),
+                t("Current Age", "当前年龄"),
                 min_value=18,
                 max_value=100,
                 value=min(max(int(st.session_state.person2_current_age), 18), 100),
                 step=1,
                 help=t("Current age at the start of the projection.", "预测开始时的当前年龄。"),
             )
-            if module_super_enabled:
+
+        if module_super_enabled:
+            p2_accum_balance_col, p2_accum_cost_col = st.columns(2)
+            with p2_accum_balance_col:
                 person2_accum_super_balance = currency_text_input(
-                t("Person 2 Accumulation Super Balance", "人物 2 累积型养老金余额"),
-                st.session_state.person2_accum_super_balance,
-                "person2_accum_super_balance_input",
-                help_text=t("Opening accumulation super balance.", "期初 accumulation super 余额。"),
-            )
-            if module_pension_enabled:
-                person2_pension_super_balance = currency_text_input(
-                t("Person 2 Pension Super Balance", "人物 2 养老金阶段余额"),
-                st.session_state.person2_pension_super_balance,
-                "person2_pension_super_balance_input",
-                help_text=t("Opening pension super balance.", "期初 pension super 余额。"),
-            )
-        with p2b:
-            person2_retirement_age = st.number_input(
-                t("Person 2 Retirement Age", "人物 2 退休年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person2_retirement_age), 18), 100),
-                step=1,
-                help=t(
-                    "Employment income stops once current age reaches retirement age. Enter an age below current age if already retired.",
-                    "达到退休年龄后，工作收入停止。如客户已经退休，可输入低于当前年龄的退休年龄。",
-                ),
-            )
-            if module_super_enabled:
+                    t("Accumulation Balance", "Accumulation 余额"),
+                    st.session_state.person2_accum_super_balance,
+                    "person2_accum_super_balance_input",
+                    help_text=t("Opening accumulation super balance.", "期初 accumulation super 余额。"),
+                )
+            with p2_accum_cost_col:
                 person2_accum_super_cost_base = currency_text_input(
-                t("Person 2 Accumulation Super Cost Base", "人物 2 累积型养老金成本基础"),
-                st.session_state.person2_accum_super_cost_base,
-                "person2_accum_super_cost_base_input",
-                help_text=t("Cost base used for super withdrawal CGT approximation in accumulation phase.", "用于 accumulation 阶段提取 CGT 近似计算的成本基础。"),
-            )
-            if module_pension_enabled:
+                    t("Accumulation Cost Base", "Accumulation 成本基础"),
+                    st.session_state.person2_accum_super_cost_base,
+                    "person2_accum_super_cost_base_input",
+                    help_text=t("Cost base used for super withdrawal CGT approximation in accumulation phase.", "用于 accumulation 阶段提取 CGT 近似计算的成本基础。"),
+                )
+
+        if module_pension_enabled:
+            p2_pension_balance_col, p2_pension_cost_col = st.columns(2)
+            with p2_pension_balance_col:
+                person2_pension_super_balance = currency_text_input(
+                    t("Pension Balance", "Pension 余额"),
+                    st.session_state.person2_pension_super_balance,
+                    "person2_pension_super_balance_input",
+                    help_text=t("Opening pension super balance.", "期初 pension super 余额。"),
+                )
+            with p2_pension_cost_col:
                 person2_pension_super_cost_base = currency_text_input(
-                t("Person 2 Pension Super Cost Base", "人物 2 养老金阶段成本基础"),
-                st.session_state.person2_pension_super_cost_base,
-                "person2_pension_super_cost_base_input",
-                help_text=t("Cost base carried inside the pension pool for internal tracking.", "用于 pension 池内部追踪的成本基础。"),
-            )
-        with p2c:
-            if module_pension_enabled:
-                person2_pension_start_age = st.number_input(
-                t("Person 2 Pension Start Age", "人物 2 养老金开始年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person2_pension_start_age), 18), 100),
-                step=1,
-                help=t("Age when accumulation super can start transferring into pension phase in the model.", "模型中 accumulation super 开始转入 pension 的年龄。"),
-            )
-                person2_transfer_balance_cap = currency_text_input(
-                t("Person 2 Transfer Balance Cap", "人物 2 转移余额上限"),
-                st.session_state.person2_transfer_balance_cap,
-                "person2_transfer_balance_cap_input",
-                help_text=t("Transfer Balance Cap used when moving accumulation super to pension.", "accumulation 转 pension 时使用的 Transfer Balance Cap。"),
-            )
+                    t("Pension Cost Base", "Pension 成本基础"),
+                    st.session_state.person2_pension_super_cost_base,
+                    "person2_pension_super_cost_base_input",
+                    help_text=t("Cost base carried inside the pension pool for internal tracking.", "用于 pension 池内部追踪的成本基础。"),
+                )
+
+        p2_income_col, p2_cap_col = st.columns(2)
+        with p2_income_col:
             person2_annual_income = currency_text_input(
-                t("Person 2 Annual Income", "人物 2 年收入"),
+                t("Annual Income", "年收入"),
                 st.session_state.person2_annual_income,
                 "person2_annual_income_input",
                 help_text=t("Gross annual employment income while still working.", "仍在工作时的税前年收入。"),
             )
+        with p2_cap_col:
+            if module_pension_enabled:
+                person2_transfer_balance_cap = currency_text_input(
+                    t("Transfer Balance Cap", "转移余额上限"),
+                    st.session_state.person2_transfer_balance_cap,
+                    "person2_transfer_balance_cap_input",
+                    help_text=t("Transfer Balance Cap used when moving accumulation super to pension.", "accumulation 转 pension 时使用的 Transfer Balance Cap。"),
+                )
 
     elif active_input_section == "household":
         st.subheader(t("Household", "家庭"))
@@ -3533,71 +4022,82 @@ with st.form("input_editor_form", clear_on_submit=False):
         )
 
     elif active_input_section == "returns":
-        if scenario_mode == "Single Scenario" and preset_choice == "Custom":
+        # Model Settings are deliberately editable even when they started from
+        # a named preset. Applying a change switches the scenario to Custom.
+        if True:
             st.subheader(t("Return Assumptions", "回报假设"))
-            r1, r2, r3 = st.columns(3)
-            with r1:
-                if module_super_enabled:
-                    super_income_return_mean = percentage_text_input(
-                        t("Super Income Return Mean", "养老金收益型回报均值"),
+            inflation_rate = percentage_number_input(
+                t("Inflation Rate", "通胀率"),
+                st.session_state.inflation_rate,
+                "inflation_rate_step_input",
+                decimals=1,
+                help_text=t("Inflation used to index salary and spending assumptions.", "用于收入与支出递增的 inflation 假设。"),
+            )
+
+            if module_super_enabled:
+                st.markdown(f"#### {t('Super Returns', 'Super 回报')}")
+                super_mean_col, super_risk_col = st.columns(2)
+                with super_mean_col:
+                    super_income_return_mean = percentage_number_input(
+                        t("Income Return Mean", "收益型回报均值"),
                         st.session_state.super_income_return_mean,
-                        "super_income_return_mean_input",
+                        "super_income_return_mean_step_input",
                         decimals=1,
                         help_text=t("Expected annual income-style return on super assets.", "养老金资产的年度收益型回报假设。"),
                     )
-                    super_capital_return_mean = percentage_text_input(
-                        t("Super Capital Return Mean", "养老金资本增值回报均值"),
+                    super_capital_return_mean = percentage_number_input(
+                        t("Capital Return Mean", "资本增值回报均值"),
                         st.session_state.super_capital_return_mean,
-                        "super_capital_return_mean_input",
+                        "super_capital_return_mean_step_input",
                         decimals=1,
                         help_text=t("Expected annual capital growth on super assets.", "养老金资产的年度资本增值回报假设。"),
                     )
-                inflation_rate = percentage_text_input(
-                    t("Inflation Rate", "通胀率"),
-                    st.session_state.inflation_rate,
-                    "inflation_rate_input",
-                    decimals=1,
-                    help_text=t("Inflation used to index salary and spending assumptions.", "用于收入与支出递增的 inflation 假设。"),
-                )
-            with r2:
-                if module_super_enabled:
-                    super_income_return_std = percentage_text_input(
-                        t("Super Income Return Std", "养老金收益型回报波动"),
+                with super_risk_col:
+                    super_income_return_std = percentage_number_input(
+                        t("Income Return Volatility", "收益型回报波动"),
                         st.session_state.super_income_return_std,
-                        "super_income_return_std_input",
+                        "super_income_return_std_step_input",
                         decimals=1,
+                        min_percent=0.0,
                     )
-                    super_capital_return_std = percentage_text_input(
-                        t("Super Capital Return Std", "养老金资本增值回报波动"),
+                    super_capital_return_std = percentage_number_input(
+                        t("Capital Return Volatility", "资本增值回报波动"),
                         st.session_state.super_capital_return_std,
-                        "super_capital_return_std_input",
+                        "super_capital_return_std_step_input",
                         decimals=1,
+                        min_percent=0.0,
                     )
-            with r3:
-                if module_non_super_enabled:
-                    non_super_income_return_mean = percentage_text_input(
-                        t("Non-Super Income Return Mean", "非养老金收益型回报均值"),
+
+            if module_non_super_enabled:
+                st.markdown(f"#### {t('Non-Super Returns', '非 Super 回报')}")
+                non_super_mean_col, non_super_risk_col = st.columns(2)
+                with non_super_mean_col:
+                    non_super_income_return_mean = percentage_number_input(
+                        t("Income Return Mean", "收益型回报均值"),
                         st.session_state.non_super_income_return_mean,
-                        "non_super_income_return_mean_input",
+                        "non_super_income_return_mean_step_input",
                         decimals=1,
                     )
-                    non_super_capital_return_mean = percentage_text_input(
-                        t("Non-Super Capital Return Mean", "非养老金资本增值回报均值"),
+                    non_super_capital_return_mean = percentage_number_input(
+                        t("Capital Return Mean", "资本增值回报均值"),
                         st.session_state.non_super_capital_return_mean,
-                        "non_super_capital_return_mean_input",
+                        "non_super_capital_return_mean_step_input",
                         decimals=1,
                     )
-                    non_super_income_return_std = percentage_text_input(
-                        t("Non-Super Income Return Std", "非养老金收益型回报波动"),
+                with non_super_risk_col:
+                    non_super_income_return_std = percentage_number_input(
+                        t("Income Return Volatility", "收益型回报波动"),
                         st.session_state.non_super_income_return_std,
-                        "non_super_income_return_std_input",
+                        "non_super_income_return_std_step_input",
                         decimals=1,
+                        min_percent=0.0,
                     )
-                    non_super_capital_return_std = percentage_text_input(
-                        t("Non-Super Capital Return Std", "非养老金资本增值回报波动"),
+                    non_super_capital_return_std = percentage_number_input(
+                        t("Capital Return Volatility", "资本增值回报波动"),
                         st.session_state.non_super_capital_return_std,
-                        "non_super_capital_return_std_input",
+                        "non_super_capital_return_std_step_input",
                         decimals=1,
+                        min_percent=0.0,
                     )
         else:
             selected_preset = preset_choice if preset_choice in runtime_presets else "Base Case"
@@ -3650,21 +4150,24 @@ with st.form("input_editor_form", clear_on_submit=False):
 
     elif active_input_section == "simulation":
         st.subheader(t("Simulation", "模拟设置"))
-        sim1, sim2 = st.columns(2)
-        with sim1:
-            st.metric(t("Number of Simulations", "模拟次数"), f"{int(st.session_state.number_of_simulations):,}")
-            st.caption(t("Controlled by Simulation Depth in the sidebar.", "由侧边栏的模拟深度控制。"))
-            number_of_simulations = int(st.session_state.number_of_simulations)
-        with sim2:
-            random_seed = st.number_input(
-                t("Random Seed", "随机种子"),
-                value=int(st.session_state.random_seed),
-                step=1,
-            )
+        st.caption(t(
+            f"Monte Carlo simulations: {int(st.session_state.number_of_simulations):,} · controlled by Simulation Depth below.",
+            f"蒙特卡洛模拟次数：{int(st.session_state.number_of_simulations):,} · 由下方的模拟深度控制。",
+        ))
+        number_of_simulations = int(st.session_state.number_of_simulations)
+        random_seed = st.number_input(
+            t("Random Seed", "随机种子"),
+            value=int(st.session_state.random_seed),
+            step=1,
+        )
         
 
 
-    apply_inputs_button = st.form_submit_button(t("Apply Inputs", "应用输入"), width="stretch")
+    apply_inputs_button = st.form_submit_button(
+        t("Apply Inputs", "应用输入"),
+        width="stretch",
+        on_click=mark_assumption_settings_custom if active_input_section == "returns" else None,
+    )
     if apply_inputs_button:
         st.toast(t("Inputs applied.", "输入已应用。"))
 
@@ -4025,6 +4528,7 @@ if run_button:
         st.session_state.last_run_inputs_by_scenario = scenario_inputs_map
         st.session_state.active_result_set_name = "Current Results"
         st.session_state.workspace_mode = "View Results"
+        st.rerun()
 
 
 # ============================================================
@@ -4507,26 +5011,32 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                 )
 
     else:
-        st.subheader(t(f"Client Summary - {selected_scenario}", f"客户摘要 - {selected_scenario}"))
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric(t("Success Rate", "成功率"), f"{selected_success_rate:.1%}")
-        col2.metric(t("Median Final Wealth", "最终财富中位数"), f"${selected_median_final_wealth:,.0f}")
-        col3.metric(t("P10 Final Wealth", "P10 最终财富"), f"${selected_p10_final_wealth:,.0f}")
-        col4.metric(t("P90 Final Wealth", "P90 最终财富"), f"${selected_p90_final_wealth:,.0f}")
-
         render_warning_sections(input_warnings_by_scenario, output_warnings_by_scenario, view_mode)
 
-        det_fig = create_deterministic_wealth_chart_comparison(det_single_compare_df, selected_result["inputs"])
-        det_fig.update_layout(title=t("Deterministic Total Wealth Projection", "确定性总财富预测"), xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Total Wealth", "总财富"))
-        st.plotly_chart(det_fig, width="stretch", key=chart_key("deterministic", selected_scenario, view_mode, "client"))
+        render_deterministic_what_if(
+            selected_result,
+            display_det_df,
+            value_mode,
+            f"{active_name_display}_{selected_scenario}_client",
+        )
 
         percentile_fig = create_percentile_paths_chart(display_percentile_df, selected_result["inputs"], t(f"Monte Carlo Percentile Paths - {selected_scenario}", f"蒙特卡洛百分位路径 - {selected_scenario}"))
         percentile_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Total Wealth", "总财富"))
         st.plotly_chart(percentile_fig, width="stretch", key=chart_key("percentile", selected_scenario, view_mode, "client"))
 
-        failure_fig = create_failure_probability_chart(selected_result["failure_prob_df"], selected_result["inputs"], t(f"Cumulative Probability of Running Out of Money - {selected_scenario}", f"资金耗尽累计概率 - {selected_scenario}"))
-        failure_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Failure Probability", "资金耗尽概率"))
-        st.plotly_chart(failure_fig, width="stretch", key=chart_key("failure", selected_scenario, view_mode, "client"))
+        income_cashflow_fig = create_income_spending_cashflow_chart(
+            display_det_df,
+            selected_result["inputs"],
+            t(
+                f"Income, Spending & Net Cash Flow - {selected_scenario}",
+                f"收入、支出与净现金流 - {selected_scenario}",
+            ),
+        )
+        st.plotly_chart(
+            income_cashflow_fig,
+            width="stretch",
+            key=chart_key("income_spending_cashflow", selected_scenario, view_mode, "client"),
+        )
 
         with st.expander(t("Export PDF Report", "导出 PDF 报告"), expanded=False):
             render_pdf_export_controls(

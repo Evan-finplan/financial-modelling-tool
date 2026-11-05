@@ -26,13 +26,13 @@ VIVID_COLOURWAY = [
 pio.templates["jbwere"] = go.layout.Template(
     layout=go.Layout(
         colorway=VIVID_COLOURWAY,
-        font=dict(family="Arial, sans-serif", size=12, color="#182A3A"),
-        title=dict(font=dict(family="Arial, sans-serif", size=18, color="#00205B")),
+        font=dict(family="Arial, sans-serif", size=13, color="#243746"),
+        title=dict(font=dict(family="Arial, sans-serif", size=20, color="#00205B")),
         paper_bgcolor="#FFFFFF",
         plot_bgcolor="#FFFFFF",
         xaxis=dict(gridcolor="#DDE6EB", linecolor="#5B91A4", zerolinecolor="#C7D6DE"),
         yaxis=dict(gridcolor="#DDE6EB", linecolor="#5B91A4", zerolinecolor="#C7D6DE"),
-        legend=dict(bgcolor="rgba(255,255,255,0.82)"),
+        legend=dict(bgcolor="rgba(255,255,255,0)", font=dict(size=13, color="#243746")),
     )
 )
 pio.templates.default = "plotly_white+jbwere"
@@ -55,6 +55,35 @@ def _is_chinese_chart(inputs):
 
 def _chart_text(inputs, en, zh):
     return zh if _is_chinese_chart(inputs) else en
+
+
+def _style_primary_projection_chart(fig):
+    """Apply the shared high-readability layout used by the three client charts."""
+    fig.update_layout(
+        font=dict(family="Arial, sans-serif", size=14, color="#243746"),
+        title_font=dict(family="Arial, sans-serif", size=21, color="#102A43"),
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.42,
+            xanchor="center",
+            x=0.5,
+            bgcolor="rgba(255,255,255,0)",
+            font=dict(size=13, color="#243746"),
+        ),
+        margin=dict(t=115, b=165),
+    )
+    fig.update_xaxes(
+        title_font=dict(size=16, color="#344A5E"),
+        tickfont=dict(size=13, color="#526675"),
+        title_standoff=18,
+    )
+    fig.update_yaxes(
+        title_font=dict(size=16, color="#344A5E"),
+        tickfont=dict(size=13, color="#526675"),
+        title_standoff=16,
+    )
+    return fig
 
 
 def _add_lifecycle_markers(fig, inputs):
@@ -87,11 +116,16 @@ def _add_lifecycle_markers(fig, inputs):
         seen.add(dedupe_key)
         year_groups.setdefault(x_value, []).append(label)
 
-    line_colours = ["rgba(80,80,80,0.55)", "rgba(80,80,80,0.45)", "rgba(80,80,80,0.35)", "rgba(80,80,80,0.25)"]
-    y_positions = [1.11, 1.06, 1.01, 0.96]
+    # Stagger simultaneous milestones enough for 11px labels to remain distinct.
+    y_positions = [1.22, 1.11, 1.00, 0.89]
 
     for x_value, labels in sorted(year_groups.items()):
-        fig.add_vline(x=x_value, line_dash="dash", line_color="rgba(90,90,90,0.45)")
+        fig.add_vline(
+            x=x_value,
+            line_dash="dot",
+            line_width=1,
+            line_color="rgba(82,102,117,0.38)",
+        )
         for idx, label in enumerate(labels):
             fig.add_annotation(
                 x=x_value,
@@ -100,13 +134,12 @@ def _add_lifecycle_markers(fig, inputs):
                 yref="paper",
                 text=label,
                 showarrow=False,
-                xanchor="left" if idx % 2 == 0 else "right",
-                align="left",
-                bgcolor="rgba(255,255,255,0.82)",
-                bordercolor=line_colours[idx % len(line_colours)],
-                borderwidth=1,
-                borderpad=2,
-                font=dict(size=11),
+                xanchor="center",
+                align="center",
+                bgcolor="rgba(255,255,255,0)",
+                borderwidth=0,
+                borderpad=0,
+                font=dict(size=11, color="#526675"),
             )
 
     return fig
@@ -151,6 +184,94 @@ def create_deterministic_wealth_chart_comparison(det_scenarios_df, inputs):
     return _format_currency_axis(fig, "y")
 
 
+def create_deterministic_what_if_chart(comparison_df, inputs, title_text, composition_df=None):
+    """Show plan paths over an optional stacked view of adjusted-plan assets."""
+    plan_names = list(dict.fromkeys(comparison_df["plan"].tolist()))
+    if len(plan_names) != 2:
+        raise ValueError("Deterministic what-if chart requires exactly two plans")
+
+    fig = go.Figure()
+
+    if composition_df is not None and not composition_df.empty:
+        years = composition_df["financial_year_end"]
+
+        def values(column):
+            if column in composition_df.columns:
+                return composition_df[column].fillna(0.0).astype(float)
+            return years * 0.0
+
+        components = [
+            (
+                _chart_text(inputs, "Super", "养老金"),
+                values("ending_total_super_balance"),
+                "#4C78A8",
+            ),
+            (
+                _chart_text(inputs, "Investments & cash", "投资与现金"),
+                values("ending_non_super_balance")
+                + values("ending_cash_reserve_balance")
+                + values("ending_discretionary_trust_balance")
+                + values("non_deductible_offset_balance")
+                + values("deductible_offset_balance")
+                + values("main_residence_offset_balance")
+                + values("investment_deductible_offset_balance"),
+                "#59A14F",
+            ),
+            (
+                _chart_text(inputs, "Property equity", "物业净值"),
+                values("residential_property_net_equity")
+                + values("main_residence_net_equity"),
+                "#F2CF5B",
+            ),
+            (
+                _chart_text(inputs, "Other debt", "其他债务"),
+                -(values("non_deductible_debt_balance") + values("investment_deductible_debt_balance")),
+                "#E45756",
+            ),
+        ]
+        for label, component_values, colour in components:
+            if component_values.abs().sum() > 0.01:
+                fig.add_trace(go.Bar(
+                    x=years,
+                    y=component_values,
+                    name=label,
+                    marker=dict(color=colour, line=dict(color="#FFFFFF", width=0.4)),
+                    opacity=0.78,
+                    hovertemplate=(
+                        f"{_chart_text(inputs, 'Financial Year', '财政年度')}: %{{x}}FY<br>"
+                        f"{label}: $%{{y:,.0f}}<extra></extra>"
+                    ),
+                ))
+    styles = [
+        dict(color="#526675", width=3, dash="dash"),
+        dict(color="#007F86", width=4, dash="solid"),
+    ]
+    for index, plan_name in enumerate(plan_names):
+        path = comparison_df[comparison_df["plan"] == plan_name]
+        fig.add_trace(go.Scatter(
+            x=path["financial_year_end"],
+            y=path["total_wealth"],
+            mode="lines",
+            name=plan_name,
+            line=styles[index],
+            hovertemplate=(
+                f"{_chart_text(inputs, 'Financial Year', '财政年度')}: %{{x}}FY<br>"
+                f"{plan_name}: $%{{y:,.0f}}<extra></extra>"
+            ),
+        ))
+
+    fig = _add_lifecycle_markers(fig, inputs)
+    fig.update_layout(
+        title=title_text,
+        xaxis_title=_chart_text(inputs, "Financial Year", "财政年度"),
+        yaxis_title=_chart_text(inputs, "Total Wealth", "总财富"),
+        hovermode="x unified",
+        barmode="relative",
+    )
+    fig = _style_primary_projection_chart(fig)
+    return _format_currency_axis(fig, "y")
+
+
 # ============================================================
 # SECTION: MONTE CARLO CHARTS
 # ============================================================
@@ -164,18 +285,8 @@ def create_percentile_paths_chart(percentile_df, inputs, title_text):
             y=percentile_df["p10"],
             mode="lines",
             name="P10",
-            line=dict(color="#D62728", width=3),
+            line=dict(color="rgba(31, 119, 180, 0.25)", width=1),
             hovertemplate="Financial Year: %{x}FY<br>P10: $%{y:,.0f}<extra></extra>",
-        )
-    )
-    fig.add_trace(
-        go.Scatter(
-            x=percentile_df["financial_year_end"],
-            y=percentile_df["p50"],
-            mode="lines",
-            name="P50",
-            line=dict(color="#1F77B4", width=4),
-            hovertemplate="Financial Year: %{x}FY<br>P50: $%{y:,.0f}<extra></extra>",
         )
     )
     fig.add_trace(
@@ -183,9 +294,21 @@ def create_percentile_paths_chart(percentile_df, inputs, title_text):
             x=percentile_df["financial_year_end"],
             y=percentile_df["p90"],
             mode="lines",
-            name="P90",
-            line=dict(color="#2CA02C", width=3),
+            name="P10-P90 range",
+            line=dict(color="rgba(31, 119, 180, 0.25)", width=1),
+            fill="tonexty",
+            fillcolor="rgba(31, 119, 180, 0.18)",
             hovertemplate="Financial Year: %{x}FY<br>P90: $%{y:,.0f}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=percentile_df["financial_year_end"],
+            y=percentile_df["p50"],
+            mode="lines",
+            name="P50 median",
+            line=dict(color="#007F86", width=4),
+            hovertemplate="Financial Year: %{x}FY<br>P50: $%{y:,.0f}<extra></extra>",
         )
     )
 
@@ -198,6 +321,117 @@ def create_percentile_paths_chart(percentile_df, inputs, title_text):
         hovermode="x unified",
     )
 
+    fig = _style_primary_projection_chart(fig)
+    return _format_currency_axis(fig, "y")
+
+
+def create_income_spending_cashflow_chart(det_df, inputs, title_text):
+    """Show cash sources, true consumption/tax outflows and pre-allocation cash flow."""
+    years = det_df["financial_year_end"]
+
+    def raw_values(column):
+        if column in det_df.columns:
+            return det_df[column].fillna(0.0).astype(float)
+        return years * 0.0
+
+    def values(column):
+        return raw_values(column).clip(lower=0.0)
+
+    work_income = values("household_gross_income")
+    if "household_gross_income" not in det_df.columns:
+        work_income = values("household_net_income")
+
+    investment_cash_sources = sum(
+        (values(column) for column in [
+            "non_super_income_earnings",
+            "discretionary_trust_net_income",
+            "total_minimum_pension_drawdown",
+            "cash_reserve_withdrawal",
+            "non_super_withdrawal",
+            "total_extra_super_withdrawal",
+            "residential_property_sale_proceeds",
+        ]),
+        years * 0.0,
+    )
+    signed_property_cashflow = raw_values("residential_property_net_cashflow")
+    investment_income = investment_cash_sources + signed_property_cashflow.clip(lower=0.0)
+    investment_shortfall = -signed_property_cashflow.clip(upper=0.0)
+
+    spending = sum(
+        (values(column) for column in [
+            "spending",
+            "non_deductible_debt_interest",
+            "non_deductible_principal_repayment",
+            "deductible_principal_repayment",
+        ]),
+        years * 0.0,
+    ) + investment_shortfall
+    taxation = sum(
+        (values(column) for column in [
+            "total_personal_tax",
+            "non_super_tax_paid",
+            "total_super_withdrawal_cgt_tax",
+        ]),
+        years * 0.0,
+    )
+    net_cashflow = work_income + investment_income - spending - taxation
+
+    work_label = _chart_text(inputs, "Employment income", "工作收入")
+    investment_label = _chart_text(inputs, "Investment income & withdrawals", "投资收入与提取")
+    spending_label = _chart_text(inputs, "Spending", "生活支出")
+    tax_label = _chart_text(inputs, "Taxation", "税款")
+    net_label = _chart_text(inputs, "Net cash flow before allocation", "配置前净现金流")
+    fig = go.Figure([
+        go.Bar(
+            x=years,
+            y=work_income,
+            name=work_label,
+            marker=dict(color="#4C78A8"),
+            hovertemplate=f"%{{x}}FY<br>{work_label}: $%{{y:,.0f}}<extra></extra>",
+        ),
+        go.Bar(
+            x=years,
+            y=investment_income,
+            name=investment_label,
+            marker=dict(color="#76B7B2"),
+            hovertemplate=f"%{{x}}FY<br>{investment_label}: $%{{y:,.0f}}<extra></extra>",
+        ),
+        go.Bar(
+            x=years,
+            y=-spending,
+            name=spending_label,
+            marker=dict(color="#F28E2B"),
+            customdata=spending,
+            hovertemplate=f"%{{x}}FY<br>{spending_label}: -$%{{customdata:,.0f}}<extra></extra>",
+        ),
+        go.Bar(
+            x=years,
+            y=-taxation,
+            name=tax_label,
+            marker=dict(color="#E15759"),
+            customdata=taxation,
+            hovertemplate=f"%{{x}}FY<br>{tax_label}: -$%{{customdata:,.0f}}<extra></extra>",
+        ),
+        go.Scatter(
+            x=years,
+            y=net_cashflow,
+            mode="lines+markers",
+            name=net_label,
+            line=dict(color="#007F86", width=4),
+            marker=dict(size=7, color="#FFFFFF", line=dict(color="#007F86", width=2)),
+            hovertemplate=f"%{{x}}FY<br>{net_label}: $%{{y:,.0f}}<extra></extra>",
+        ),
+    ])
+    fig = _add_lifecycle_markers(fig, inputs)
+    fig.add_hline(y=0, line_color="#182A3A", line_width=1)
+    fig.update_layout(
+        title=title_text,
+        barmode="relative",
+        xaxis_title=_chart_text(inputs, "Financial Year", "财政年度"),
+        yaxis_title=_chart_text(inputs, "Annual cash flow", "年度现金流"),
+        hovermode="x unified",
+    )
+    fig = _style_primary_projection_chart(fig)
     return _format_currency_axis(fig, "y")
 
 
