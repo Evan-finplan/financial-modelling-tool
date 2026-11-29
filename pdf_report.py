@@ -3,11 +3,12 @@ import math
 import re
 from datetime import datetime
 from pathlib import Path
+from uuid import uuid4
 from xml.sax.saxutils import escape
 
 import numpy as np
 import pandas as pd
-from reportlab.graphics.shapes import Drawing, Line, PolyLine, Rect, String
+from reportlab.graphics.shapes import Circle, Drawing, Line, PolyLine, Rect, String
 from reportlab.lib import colors
 from reportlab.lib.enums import TA_CENTER, TA_LEFT
 from reportlab.lib.pagesizes import A4
@@ -27,7 +28,9 @@ from reportlab.platypus import (
 )
 
 from debt_analysis import build_debt_strategy_comparison_df
+from charts import CLIENT_BASE_LINE_COLOUR, build_cashflow_breakdown, client_base_metric
 from module_config import active_module_names
+from results_story import cashflow_change_drivers, percentile_explanation_points
 from strategy_analysis import build_assumption_change_df, build_strategy_comparison_df
 
 
@@ -44,7 +47,7 @@ PDF_CHART_KEYS = (
 
 CHART_LABELS = {
     "wealth_projection": ("Total wealth projection", "总财富预测"),
-    "income_spending": ("Income and spending", "收入与支出"),
+    "income_spending": ("Income, spending and net cash flow", "收入、支出与净现金流"),
     "percentile_paths": ("Monte Carlo percentile paths", "蒙特卡洛百分位路径"),
     "failure_probability": ("Probability of running out of money", "资金耗尽概率"),
     "final_wealth_distribution": ("Distribution of final wealth", "最终财富分布"),
@@ -329,20 +332,16 @@ def build_key_milestones(det_df, inputs, is_chinese=False):
     return unique
 
 
-def _normalise_series(values):
-    return [_safe_number(value) for value in values]
-
-
-def _line_chart(x_values, series, font_name, percent_axis=False, width=175 * mm, height=76 * mm):
+def _line_chart(x_values, series, font_name, percent_axis=False, width=169 * mm, height=76 * mm):
     drawing = Drawing(width, height)
-    left, right, bottom, top = 16 * mm, 5 * mm, 13 * mm, 7 * mm
+    left, right, bottom, top = 16 * mm, 5 * mm, 13 * mm, (7 + 4 * ((len(series) - 1) // 3)) * mm
     plot_width = width - left - right
     plot_height = height - bottom - top
     x_values = list(x_values)
     if not x_values:
         return drawing
 
-    all_values = [value for _, values, _ in series for value in _normalise_series(values)]
+    all_values = [_safe_number(value) for _, values, _ in series for value in values if value is not None]
     y_min = min([0.0] + all_values)
     y_max = max([1.0] + all_values)
     if y_max <= y_min:
@@ -369,22 +368,28 @@ def _line_chart(x_values, series, font_name, percent_axis=False, width=175 * mm,
         drawing.add(String(x, bottom - 5 * mm, str(x_values[index]), textAnchor="middle", fontName=font_name, fontSize=8, fillColor=JBW_MUTED))
 
     for series_index, (label, raw_values, colour) in enumerate(series):
-        values = _normalise_series(raw_values)
+        values = list(raw_values)
+        dash = [5, 3] if colour == colors.HexColor(CLIENT_BASE_LINE_COLOUR) else None
         points = []
-        for index, value in enumerate(values):
-            x = left + plot_width * (index / max(len(values) - 1, 1))
-            y = bottom + plot_height * ((value - y_min) / (y_max - y_min))
-            points.extend([x, y])
-        if len(points) >= 4:
-            drawing.add(PolyLine(points, strokeColor=colour, strokeWidth=1.7, fillColor=None))
+        for index, value in enumerate([*values, None]):
+            if value is None:
+                if len(points) >= 4:
+                    drawing.add(PolyLine(points, strokeColor=colour, strokeWidth=1.7, fillColor=None, strokeDashArray=dash))
+                elif points:
+                    drawing.add(Circle(*points, 2, fillColor=colour, strokeColor=None))
+                points = []
+            else:
+                x = left + plot_width * (index / max(len(x_values) - 1, 1))
+                y = bottom + plot_height * ((_safe_number(value) - y_min) / (y_max - y_min))
+                points.extend([x, y])
         legend_x = left + (series_index % 3) * (plot_width / 3)
         legend_y = height - 3 * mm - (series_index // 3) * 4 * mm
-        drawing.add(Line(legend_x, legend_y, legend_x + 5 * mm, legend_y, strokeColor=colour, strokeWidth=2))
+        drawing.add(Line(legend_x, legend_y, legend_x + 5 * mm, legend_y, strokeColor=colour, strokeWidth=2, strokeDashArray=dash))
         drawing.add(String(legend_x + 6 * mm, legend_y - 2, str(label), fontName=font_name, fontSize=8, fillColor=JBW_INK))
     return drawing
 
 
-def _histogram_chart(values, font_name, width=175 * mm, height=76 * mm):
+def _histogram_chart(values, font_name, width=175 * mm, height=76 * mm, *, baseline=None, baseline_label=""):
     drawing = Drawing(width, height)
     left, right, bottom, top = 16 * mm, 5 * mm, 13 * mm, 7 * mm
     plot_width = width - left - right
@@ -392,7 +397,8 @@ def _histogram_chart(values, font_name, width=175 * mm, height=76 * mm):
     values = np.asarray([_safe_number(v) for v in values], dtype=float)
     if values.size == 0:
         return drawing
-    counts, edges = np.histogram(values, bins=min(20, max(8, int(math.sqrt(values.size)))))
+    extent = None if baseline is None else (min(values.min(), baseline), max(values.max(), baseline))
+    counts, edges = np.histogram(values, bins=min(20, max(8, int(math.sqrt(values.size)))), range=extent)
     maximum = max(int(counts.max()), 1)
     bar_width = plot_width / max(len(counts), 1)
     drawing.add(Line(left, bottom, left, bottom + plot_height, strokeColor=JBW_BLUE, strokeWidth=0.8))
@@ -409,6 +415,11 @@ def _histogram_chart(values, font_name, width=175 * mm, height=76 * mm):
         median_x = left + plot_width * (median - edges[0]) / (edges[-1] - edges[0])
         drawing.add(Line(median_x, bottom, median_x, bottom + plot_height, strokeColor=JBW_NAVY, strokeWidth=1.5))
         drawing.add(String(median_x, bottom + plot_height + 2, "P50", textAnchor="middle", fontName=font_name, fontSize=8, fillColor=JBW_NAVY))
+    if baseline is not None:
+        colour = colors.HexColor(CLIENT_BASE_LINE_COLOUR)
+        baseline_x = left + plot_width * (baseline - edges[0]) / (edges[-1] - edges[0])
+        drawing.add(Line(baseline_x, bottom, baseline_x, bottom + plot_height, strokeColor=colour, strokeWidth=1.6, strokeDashArray=[5, 3]))
+        drawing.add(String(left, height - 2 * mm, baseline_label, fontName=font_name, fontSize=8, fillColor=colour))
     return drawing
 
 
@@ -448,41 +459,126 @@ def _chart_flowable(chart_key, selected_result, comparison_results, selected_sce
     summary_df = selected_result["summary_df"].copy()
     inputs = selected_result["inputs"]
     years = det_df["financial_year_end"].astype(int).tolist()
+    baseline = selected_result.get("client_base")
+    baseline_label = _text(is_chinese, "Client Base Scenario", "客户基础情景")
+
+    def add_baseline(series, chart_kind, chart_years):
+        if baseline is not None:
+            values_by_year = client_base_metric(baseline, chart_kind)
+            values = [values_by_year.get(year) for year in chart_years]
+            if any(value is not None for value in values):
+                series.append((baseline_label, values, colors.HexColor(CLIENT_BASE_LINE_COLOUR)))
+        return series
 
     if chart_key == "wealth_projection":
         series = []
-        for index, (scenario, result) in enumerate(comparison_results.items()):
-            series.append((_scenario_label(scenario, is_chinese), result["det_df"]["total_wealth"].tolist(), _PALETTE[index % len(_PALETTE)]))
-        drawing = _line_chart(years, series, font_name)
+        what_if = selected_result.get("what_if")
+        if what_if:
+            series = [
+                (_text(is_chinese, "Base plan", "基准方案"), det_df["total_wealth"].tolist(), _PALETTE[0]),
+                (_text(is_chinese, "Adjusted plan", "调整方案"), what_if["det_df"]["total_wealth"].tolist(), _PALETTE[1]),
+            ]
+        else:
+            for index, (scenario, result) in enumerate(comparison_results.items()):
+                series.append((_scenario_label(scenario, is_chinese), result["det_df"]["total_wealth"].tolist(), _PALETTE[index % len(_PALETTE)]))
+        drawing = _line_chart(years, add_baseline(series, "wealth", years), font_name)
     elif chart_key == "income_spending":
-        series = []
-        income_columns = [column for column in ["person1_net_income", "person2_net_income", "person1_min_pension_drawdown", "person2_min_pension_drawdown"] if column in det_df.columns]
-        total_income = det_df[income_columns].fillna(0).sum(axis=1).tolist() if income_columns else [0] * len(det_df)
-        series.append((_text(is_chinese, "Net income and pension", "净收入及养老金"), total_income, _PALETTE[0]))
-        if "spending" in det_df.columns:
-            series.append((_text(is_chinese, "Household spending", "家庭支出"), det_df["spending"].tolist(), _PALETTE[1]))
-        drawing = _line_chart(years, series, font_name)
+        _, totals = _cashflow_report_data(det_df, inputs, is_chinese)
+        inflow = totals["employment"] + totals["investment"]
+        net = inflow + totals["spending"] + totals["tax"]
+        series = [
+            (_text(is_chinese, "Inflows incl. withdrawals", "流入（含提款）"), inflow.tolist(), _PALETTE[0]),
+            (_text(is_chinese, "Spending and scheduled debt", "支出及计划还款"), totals["spending"].tolist(), _PALETTE[1]),
+            (_text(is_chinese, "Household cash taxes", "家庭现金税款"), totals["tax"].tolist(), _PALETTE[3]),
+            (_text(is_chinese, "Net before allocation", "配置前净现金流"), net.tolist(), _PALETTE[4]),
+        ]
+        drawing = _line_chart(years, add_baseline(series, "cashflow", years), font_name)
     elif chart_key == "percentile_paths":
         percentile_years = percentile_df["financial_year_end"].astype(int).tolist()
         series = [("P10", percentile_df["p10"].tolist(), _PALETTE[1]), ("P50", percentile_df["p50"].tolist(), _PALETTE[0]), ("P90", percentile_df["p90"].tolist(), _PALETTE[2])]
-        drawing = _line_chart(percentile_years, series, font_name)
+        drawing = _line_chart(percentile_years, add_baseline(series, "percentile", percentile_years), font_name)
     elif chart_key == "failure_probability":
         failure_years = failure_df["financial_year_end"].astype(int).tolist()
         series = [(_text(is_chinese, "Failure probability", "资金耗尽概率"), failure_df["failure_probability"].tolist(), _PALETTE[1])]
-        drawing = _line_chart(failure_years, series, font_name, percent_axis=True)
+        drawing = _line_chart(failure_years, add_baseline(series, "failure", failure_years), font_name, percent_axis=True)
     elif chart_key == "final_wealth_distribution":
-        drawing = _histogram_chart(summary_df["final_wealth"].tolist(), font_name)
+        comparable = baseline is not None and years[-1] == baseline["det_df"]["financial_year_end"].iloc[-1]
+        drawing = _histogram_chart(
+            summary_df["final_wealth"].tolist(), font_name,
+            baseline=client_base_metric(baseline, "histogram") if comparable else None,
+            baseline_label=baseline_label,
+        )
     elif chart_key == "tax_breakdown":
-        drawing = _line_chart(years, _tax_series(det_df, is_chinese), font_name)
+        drawing = _line_chart(years, add_baseline(_tax_series(det_df, is_chinese), "tax", years), font_name)
     elif chart_key == "total_tax":
         values = det_df["total_tax_paid"].tolist() if "total_tax_paid" in det_df.columns else [0] * len(det_df)
-        drawing = _line_chart(years, [(_text(is_chinese, "Total tax", "总税款"), values, _PALETTE[3])], font_name)
+        series = [(_text(is_chinese, "Total tax", "总税款"), values, _PALETTE[3])]
+        drawing = _line_chart(years, add_baseline(series, "tax", years), font_name)
     else:
         raise ValueError(f"Unknown chart key: {chart_key}")
 
     label = CHART_LABELS[chart_key][1 if is_chinese else 0]
-    explanation = CHART_EXPLANATIONS[chart_key][1 if is_chinese else 0]
+    explanation = _chart_explanation(chart_key, selected_result, is_chinese)
     return label, drawing, explanation
+
+
+def _cashflow_report_data(det_df, inputs, is_chinese):
+    detail = build_cashflow_breakdown(det_df, {**inputs, "ui_language": "中文" if is_chinese else "English"})
+    totals = {group: sum(amounts for _, amounts in rows) for group, rows in detail.items()}
+    return detail, totals
+
+
+def _chart_explanation(chart_key, result, cn):
+    det_df = result["det_df"]
+    inputs = result["inputs"]
+    default = CHART_EXPLANATIONS[chart_key][1 if cn else 0]
+    def amount(value):
+        return f"{'-' if value < 0 else ''}${abs(value):,.0f}"
+
+    if chart_key == "wealth_projection" and result.get("what_if"):
+        summary = result["what_if"]["summary"]
+        base = amount(summary["baseline_final_wealth"])
+        adjusted = amount(summary["adjusted_final_wealth"])
+        delta = amount(summary["final_wealth_delta"])
+        year = int(det_df["financial_year_end"].iloc[-1])
+        return _text(cn,
+            f"At FY{year}, the base plan ends at {base} and the adjusted plan at {adjusted}. The combined difference is {delta} (adjusted minus base). The other report charts use the selected base scenario.",
+            f"FY{year} 期末，基准方案为 {base}，调整方案为 {adjusted}，合计差额为 {delta}（调整减基准）。报告其他图表采用所选基准情景。")
+    if chart_key == "percentile_paths" and not result["percentile_df"].empty:
+        paths = result["percentile_df"]
+        _, retirement, end = percentile_explanation_points(
+            paths, {"start_financial_year": int(paths["financial_year_end"].iloc[0]), **inputs},
+        )
+        lines = [_text(cn, "The band from P10 to P90 spans the middle 80% of simulated wealth in each year. P50 is the median.",
+                       "P10 至 P90 涵盖各财年模拟财富中间 80% 的范围，P50 为中位数。")]
+        points = [(_text(cn, "Projection end", "预测期末"), end)]
+        if retirement is not None:
+            points.insert(0, (_text(cn, "Retirement spending starts", "退休支出开始"), retirement))
+        for label, row in points:
+            amounts = " / ".join(f"{key.upper()} {amount(row[key])}" for key in ("p10", "p50", "p90"))
+            lines.append(f"{label} (FY{int(row['financial_year_end'])}) - {amounts}.")
+        return " ".join(lines)
+    if chart_key == "income_spending" and not det_df.empty:
+        detail, totals = _cashflow_report_data(det_df, inputs, cn)
+        years = det_df["financial_year_end"]
+        target_year, _, _ = percentile_explanation_points(
+            det_df, {"start_financial_year": int(years.iloc[0]), **inputs},
+        )
+        idx = years.index[years.eq(target_year)][0] if years.eq(target_year).any() else years.index[-1]
+        net = sum(totals[key].loc[idx] for key in ("employment", "investment", "spending", "tax"))
+        year = int(years.loc[idx])
+        sentence = _text(cn,
+            f"FY{year} net cash flow before allocation is {amount(net)}, after spending and household cash taxes and including any asset withdrawals.",
+            f"FY{year} 计入资产提款、支出及家庭现金税款后，配置前净现金流为 {amount(net)}。")
+        position = years.index.get_loc(idx)
+        if position > 0:
+            drivers = cashflow_change_drivers(detail, idx, years.index[position - 1])
+            if drivers:
+                label, change = drivers[0]
+                sentence += _text(cn, f" Largest change versus the prior year: {label} ({amount(change)} effect on net cash flow).",
+                                  f" 较上年变化最大的项目为{label}（对净现金流影响 {amount(change)}）。")
+        return sentence
+    return default
 
 
 def _register_arial_compatible_font():
@@ -598,6 +694,25 @@ def _footer(canvas, doc, font_name, is_chinese):
     canvas.restoreState()
 
 
+def build_bilingual_report_snapshot(**report_options):
+    """Render both languages from the same inputs and retain the finished bytes."""
+    reference = uuid4().hex[:12].upper()
+    generated_at = datetime.now()
+    files = {
+        language: build_pdf_report_bytes(
+            **report_options, report_language=language, report_reference=reference, generated_at=generated_at,
+        )
+        for language in ("English", "中文")
+    }
+    return {
+        "reference": reference,
+        "generated_at": generated_at,
+        "scenario": report_options["selected_scenario"],
+        "value_mode": report_options["value_mode"],
+        "files": files,
+    }
+
+
 def build_pdf_report_bytes(
     selected_result,
     comparison_results,
@@ -609,6 +724,8 @@ def build_pdf_report_bytes(
     report_language=None,
     report_detail="Client Summary",
     adviser_notes="",
+    report_reference="",
+    generated_at=None,
 ):
     selected_chart_keys = [key for key in selected_chart_keys if key in PDF_CHART_KEYS]
     inputs = selected_result["inputs"]
@@ -639,7 +756,7 @@ def build_pdf_report_bytes(
         _, latin_styles = _styles(False)
         title_style = latin_styles["cover_title"]
 
-    generated_at = datetime.now()
+    generated_at = generated_at or datetime.now()
     prepared_for = _household_display_name(inputs, is_chinese)
     story.append(Spacer(1, 20 * mm))
     story.append(Paragraph(
@@ -658,6 +775,8 @@ def build_pdf_report_bytes(
         (_text(is_chinese, "Value basis", "价值口径"), _text(is_chinese, "Present Value", "现值") if value_mode == "Present Value" else _text(is_chinese, "Future Value", "终值")),
         (_text(is_chinese, "Report date", "报告日期"), generated_at.strftime("%d %B %Y") if not is_chinese else generated_at.strftime("%Y年%m月%d日")),
     ]
+    if report_reference:
+        cover_details.append((_text(is_chinese, "Report reference", "报告编号"), report_reference))
     cover_rows = [
         [
             Paragraph(f"<b>{_pdf_text(label, is_chinese)}</b>", styles["cover_meta"]),
@@ -744,6 +863,43 @@ def build_pdf_report_bytes(
         styles["small"],
     ))
     story.append(Spacer(1, 3 * mm))
+
+    story.append(Paragraph(_text(is_chinese, "Assumptions at export", "导出时采用的假设"), styles["h1"]))
+    if not det_df.empty:
+        first_year, last_year = det_df["financial_year_end"].iloc[[0, -1]]
+        period = f"FY{int(first_year)} - FY{int(last_year)}"
+        story.append(Paragraph(_pdf_text(_text(is_chinese,
+            f"{_scenario_label(selected_scenario, is_chinese)} | {period} | "
+            + ("Start-year purchasing power (present value)." if value_mode == "Present Value" else "Dollars of each projected year (future value)."),
+            f"{_scenario_label(selected_scenario, is_chinese)} | {period} | "
+            + ("按起始财年购买力（现值）。" if value_mode == "Present Value" else "按各预测财年金额（终值）。"),
+        ), is_chinese), styles["body"]))
+    assumptions = []
+    for key, en, zh, formatter in (
+        ("annual_living_expenses", "Current annual spending", "当前年度支出", _money),
+        ("retirement_spending", "Annual retirement spending", "退休年度支出", _money),
+        ("inflation_rate", "Annual inflation", "年通胀率", _percentage),
+        ("person1_retirement_age", "Person 1 retirement age", "人物 1 退休年龄", str),
+        ("person2_retirement_age", "Person 2 retirement age", "人物 2 退休年龄", str),
+    ):
+        if key in inputs and (key != "person2_retirement_age" or inputs.get("household_mode") != "One Person"):
+            assumptions.append(f"{_text(is_chinese, en, zh)}: {formatter(inputs[key])}")
+    story.append(Paragraph(_pdf_text(" | ".join(assumptions), is_chinese), styles["body"]))
+    if selected_result.get("what_if"):
+        what_if = selected_result["what_if"]
+        if what_if["changes"]:
+            changes = " | ".join(
+                f"{_text(is_chinese, en, zh)}: {value.replace(' -> ', ' / ')}"
+                for en, zh, value in what_if["changes"]
+            )
+            story.append(Paragraph(_pdf_text(_text(is_chinese, "Sensitivity settings (base / adjusted): ", "敏感度调整（基准 / 调整）：") + changes, is_chinese), styles["body"]))
+    review = list(output_warnings or []) + list(input_warnings or [])
+    review_note = (_localise_warning(review[0], is_chinese) if review else
+                   _text(is_chinese, "Confirm that the spending budget and retirement timing reflect the household plan.",
+                         "请确认支出预算和退休时间与家庭规划一致。"))
+    story.append(Paragraph(_text(is_chinese, "First review item", "优先核对事项"), styles["h1"]))
+    story.append(Paragraph(_pdf_text(review_note, is_chinese), styles["body"]))
+    story.append(PageBreak())
 
     strategy_df = build_strategy_comparison_df(comparison_results, is_chinese=is_chinese)
     if not strategy_df.empty and len(strategy_df) > 1:
@@ -837,7 +993,26 @@ def build_pdf_report_bytes(
     start_year = int(det_df["financial_year_end"].iloc[0]) if not det_df.empty else 0
     end_year = int(det_df["financial_year_end"].iloc[-1]) if not det_df.empty else 0
     start_wealth = _safe_number(det_df.iloc[0].get("total_wealth", 0)) if not det_df.empty else 0
-    wealth_direction = _text(is_chinese, "increases", "增加") if end_wealth >= start_wealth else _text(is_chinese, "decreases", "减少")
+    start_amount, end_amount = _money(start_wealth), _money(end_wealth)
+    if start_wealth == end_wealth:
+        wealth_summary = _text(
+            is_chinese,
+            f"Deterministic total wealth is {end_amount} in both FY{start_year} and FY{end_year}.",
+            f"确定性预测中，FY{start_year} 和 FY{end_year} 的总财富均为 {end_amount}。",
+        )
+    elif start_amount == end_amount:
+        wealth_summary = _text(
+            is_chinese,
+            f"Deterministic total wealth rounds to {end_amount} in both FY{start_year} and FY{end_year}.",
+            f"按报告精度取整后，FY{start_year} 和 FY{end_year} 的确定性总财富均为 {end_amount}。",
+        )
+    else:
+        wealth_direction = _text(is_chinese, "increases", "增加") if end_wealth > start_wealth else _text(is_chinese, "decreases", "减少")
+        wealth_summary = _text(
+            is_chinese,
+            f"From FY{start_year} to FY{end_year}, deterministic total wealth {wealth_direction} from {start_amount} to {end_amount}.",
+            f"从 FY{start_year} 至 FY{end_year}，确定性总财富预计由 {start_amount}{wealth_direction}至 {end_amount}。",
+        )
     shortfall_rows = det_df.loc[det_df.get("unmet_shortfall", pd.Series(0, index=det_df.index)).astype(float) > 0.01] if not det_df.empty else pd.DataFrame()
     shortfall_sentence = (
         _text(is_chinese, "No deterministic spending shortfall is projected.", "确定性预测中未出现支出资金缺口。")
@@ -850,8 +1025,8 @@ def build_pdf_report_bytes(
     )
     outlook = _text(
         is_chinese,
-        f"From FY{start_year} to FY{end_year}, deterministic total wealth {wealth_direction} from {_money(start_wealth)} to {_money(end_wealth)}. The Monte Carlo success rate is {_percentage(success_rate)}, with final wealth centred around {_money(median_final)} and a P10-P90 range of {_money(p10_final)} to {_money(p90_final)}. {shortfall_sentence}",
-        f"从 FY{start_year} 至 FY{end_year}，确定性总财富预计由 {_money(start_wealth)}{wealth_direction}至 {_money(end_wealth)}。蒙特卡洛成功率为 {_percentage(success_rate)}，期末财富中位数约为 {_money(median_final)}，P10-P90 区间为 {_money(p10_final)} 至 {_money(p90_final)}。{shortfall_sentence}",
+        f"{wealth_summary} The Monte Carlo success rate is {_percentage(success_rate)}, with final wealth centred around {_money(median_final)} and a P10-P90 range of {_money(p10_final)} to {_money(p90_final)}. {shortfall_sentence}",
+        f"{wealth_summary}蒙特卡洛成功率为 {_percentage(success_rate)}，期末财富中位数约为 {_money(median_final)}，P10-P90 区间为 {_money(p10_final)} 至 {_money(p90_final)}。{shortfall_sentence}",
     )
     story.append(Paragraph(_pdf_text(outlook, is_chinese), styles["body"]))
 
@@ -883,6 +1058,21 @@ def build_pdf_report_bytes(
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
     ]))
     story.append(milestone_table)
+    expenses = inputs.get("large_expenses", [])
+    if expenses:
+        expense_heading = _text(
+            is_chinese, "Scheduled one-off expenses (amounts in the year paid)", "计划内一次性大额支出（按支付财年的金额列示）",
+        )
+        story.append(Paragraph(expense_heading, styles["h2"]))
+        projected_years = set(det_df["financial_year_end"])
+        for expense in expenses:
+            year = expense["financial_year"]
+            label = f"FY{year} · ${expense['amount']:,.2f}"
+            if expense["note"]:
+                label += f" · {expense['note']}"
+            if year not in projected_years:
+                label += _text(is_chinese, " (outside projection)", "（超出预测期）")
+            story.append(Paragraph(_pdf_text(label, is_chinese), styles["body"]))
 
     combined_warnings = list(input_warnings or []) + list(output_warnings or [])
     if combined_warnings:
@@ -1015,7 +1205,7 @@ def build_pdf_report_bytes(
             )
             story.append(Paragraph(label, styles["h2"]))
             story.append(drawing)
-            story.append(Paragraph(explanation, styles["small"]))
+            story.append(Paragraph(_pdf_text(explanation, is_chinese), styles["small"]))
             story.append(Spacer(1, 3 * mm))
 
     story.append(CondPageBreak(55 * mm))

@@ -229,6 +229,21 @@ class Phase2ProjectionIntegrationTests(unittest.TestCase):
         inputs["person1_retirement_age"] = 65
         self.assertEqual(validate_inputs(inputs), [])
 
+    def test_validation_returns_errors_for_out_of_range_or_nonfinite_inputs(self):
+        inputs = one_person_projection_inputs()
+        cases = (
+            ("person1_retirement_age", 15, "person1_retirement_age must be between 18 and 100."),
+            ("person1_current_age", float("nan"), "person1_current_age must be finite."),
+            ("person1_pension_start_age", 62.5, "person1_pension_start_age must be a whole number."),
+            ("person1_annual_income", float("inf"), "person1_annual_income must be finite."),
+            ("projection_years", 1_000_000, "projection_years must be a whole number from 1 to 120."),
+        )
+        for field, value, expected in cases:
+            with self.subTest(field=field, value=value):
+                self.assertIn(expected, validate_inputs({**inputs, "person1_current_age": 27, field: value}))
+        with self.assertRaisesRegex(ValueError, "Projection years"):
+            run_deterministic_projection({**inputs, "projection_years": 1_000_000})
+
     def test_legacy_disabled_pension_flag_still_transfers_at_start_age(self):
         inputs = one_person_projection_inputs()
         inputs.update({

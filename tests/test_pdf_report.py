@@ -73,6 +73,26 @@ class PdfReportTests(unittest.TestCase):
         self.assertTrue(pdf_bytes.startswith(b"%PDF"))
         self.assertGreater(len(pdf_bytes), 10_000)
 
+    def test_named_report_adds_one_baseline_for_each_chart_in_both_languages(self):
+        baseline = {**self.result, "det_df": self.det_df.iloc[1:].copy()}
+        result = {
+            **self.result, "client_base": baseline,
+            "inputs": {**self.inputs, "large_expenses": [{"financial_year": 2028, "amount": 12345.67, "note": "Car <gift>"}]},
+        }
+        for chinese, label in ((False, "Client Base Scenario"), (True, "客户基础情景")):
+            for key in PDF_CHART_KEYS:
+                with self.subTest(chinese=chinese, chart=key):
+                    _, drawing, _ = pdf_report._chart_flowable(
+                        key, result, {"Named": result}, "Named", "Future Value", "Helvetica", chinese,
+                    )
+                    self.assertEqual(sum(getattr(item, "text", "") == label for item in drawing.contents), 1)
+            pdf = build_pdf_report_bytes(
+                selected_result=result, comparison_results={"Named": result},
+                selected_scenario="Named", selected_chart_keys=PDF_CHART_KEYS,
+                report_language="中文" if chinese else "English",
+            )
+            self.assertTrue(pdf.startswith(b"%PDF"))
+
     def test_pdf_report_supports_chinese_text(self):
         result_with_old_english_language = {**self.result, "inputs": {**self.inputs, "ui_language": "🇬🇧 English", "report_title": "退休财务预测"}}
         with patch("pdf_report._styles", wraps=pdf_report._styles) as style_spy:
@@ -87,6 +107,55 @@ class PdfReportTests(unittest.TestCase):
             style_spy.assert_called_once_with(True)
         self.assertTrue(pdf_bytes.startswith(b"%PDF"))
         self.assertGreater(len(pdf_bytes), 5_000)
+
+    def test_flat_wealth_outlook_uses_neutral_language_in_both_reports(self):
+        for final_wealth, expected_phrases in (
+            (1_000_000, ("is $1.00m in both", "的总财富均为 $1.00m")),
+            (1_000_100, ("rounds to $1.00m in both", "按报告精度取整后")),
+        ):
+            det_df = self.det_df.copy()
+            det_df.loc[det_df.index[-1], "total_wealth"] = final_wealth
+            result = {**self.result, "det_df": det_df}
+            for language, expected in zip(("English", "中文"), expected_phrases):
+                with self.subTest(final_wealth=final_wealth, language=language):
+                    with patch("pdf_report._pdf_text", wraps=pdf_report._pdf_text) as rendered_text:
+                        build_pdf_report_bytes(
+                            selected_result=result,
+                            comparison_results={"Base Case": result},
+                            selected_scenario="Base Case",
+                            selected_chart_keys=[],
+                            report_language=language,
+                        )
+                    self.assertTrue(any(expected in call.args[0] for call in rendered_text.call_args_list))
+
+    def test_bilingual_snapshot_uses_one_reference_and_keeps_finished_files(self):
+        options = dict(
+            selected_result=self.result,
+            comparison_results={"Base Case": self.result},
+            selected_scenario="Base Case",
+            selected_chart_keys=["wealth_projection", "percentile_paths", "income_spending"],
+            value_mode="Present Value",
+        )
+        with patch("pdf_report.build_pdf_report_bytes", wraps=build_pdf_report_bytes) as render:
+            snapshot = pdf_report.build_bilingual_report_snapshot(**options)
+        self.assertEqual(render.call_count, 2)
+        for call in render.call_args_list:
+            self.assertEqual(call.kwargs["report_reference"], snapshot["reference"])
+            self.assertEqual(call.kwargs["generated_at"], snapshot["generated_at"])
+            self.assertEqual(call.kwargs["value_mode"], "Present Value")
+        frozen_files = snapshot["files"].copy()
+        self.result["det_df"].loc[0, "total_wealth"] = 0
+        self.assertEqual(snapshot["files"], frozen_files)
+        self.assertTrue(all(data.startswith(b"%PDF") for data in frozen_files.values()))
+
+    def test_adjusted_chart_annotation_uses_same_values_in_both_languages(self):
+        result = {**self.result, "what_if": {"summary": {
+            "baseline_final_wealth": 920_000, "adjusted_final_wealth": 900_000, "final_wealth_delta": -20_000,
+        }}}
+        for cn in (False, True):
+            explanation = pdf_report._chart_explanation("wealth_projection", result, cn)
+            for expected in ("FY2030", "$920,000", "$900,000", "$20,000"):
+                self.assertIn(expected, explanation)
 
     def test_technical_appendix_report_includes_strategy_support_sections(self):
         strategy_result = {

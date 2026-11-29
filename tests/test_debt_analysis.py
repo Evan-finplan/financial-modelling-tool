@@ -1,5 +1,7 @@
 import unittest
 
+from charts import build_cashflow_breakdown
+
 import pandas as pd
 
 from debt_analysis import (
@@ -195,7 +197,13 @@ class DebtProjectionIntegrationTests(unittest.TestCase):
             "investment_deductible_offset_balance": 0.0,
             "residential_property_enabled": False,
         }
-        result = run_deterministic_projection(inputs).iloc[0]
+        projection = run_deterministic_projection(inputs)
+        result = projection.iloc[0]
+        detail = build_cashflow_breakdown(projection, inputs)
+        totals = {key: sum(amounts for _, amounts in lines) for key, lines in detail.items()}
+        self.assertAlmostEqual(totals["spending"].iloc[0], -180_000)
+        for balance, shortfall in zip(sum(totals.values()), projection["unmet_shortfall"]):
+            self.assertAlmostEqual(balance, -shortfall, places=5)
         self.assertEqual(result["non_deductible_debt_interest"], 8_000)
         self.assertEqual(result["non_deductible_scheduled_principal"], 12_000)
         self.assertEqual(result["non_deductible_debt_balance"], 88_000)

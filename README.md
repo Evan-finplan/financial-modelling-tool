@@ -1,12 +1,21 @@
 # Retirement Modelling Suite (Australia)
 
-A Streamlit-based financial modelling tool for analysing retirement, superannuation, tax, asset drawdown and debt-strategy outcomes under Australian rules.
+A bilingual Australian retirement modelling tool for advisers and clients. Build a household plan, compare it with alternative scenarios and explain the results through interactive charts, annual cash-flow detail and downloadable reports.
 
 ---
 
 ## 🌐 Live App
 
-👉 https://financial-modelling-tool-4ea8y7mxom9xjgbpfzzbyd.streamlit.app/
+[Open the retirement modelling tool](https://financial-modelling-tool-4ea8y7mxom9xjgbpfzzbyd.streamlit.app/)
+
+## Build and compare a plan
+
+1. **Current Position** — Enter household details, income, opening balances, property and debt.
+2. **Your Plan** — Set retirement timing and spending. Add any one-off after-tax expenses by Australian financial year, with an optional note for each expense.
+3. **Scenario** — Select **Client Base Scenario** or give an alternative its own name. Review contribution schedules and CGT reform settings here.
+4. **Model Settings** — Review projection assumptions and returns. Then run the simulation from the sidebar.
+
+Each successful **Client Base Scenario** run updates the session baseline. Named scenarios preserve it and show a dashed baseline reference on the projection charts. Save individual runs as named result snapshots to revisit them during the session.
 
 ---
 
@@ -53,14 +62,22 @@ A Streamlit-based financial modelling tool for analysing retirement, superannuat
 
 ## 🖥️ Run Locally
 
-pip install -r requirements.txt  
-streamlit run app.py
+```sh
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
+```
 
-## 🔒 Public-session privacy and upload safeguards
+## Save, restore and export
 
-- The app does not use a customer database or persist model inputs between browser sessions.
-- Users can select **Clear This Session** to remove inputs, uploaded data, simulation results and saved snapshots from the current session.
-- Excel uploads are limited to `.xlsx` files of 10 MB or less. Macros, external links, oversized worksheets and unusually large compressed workbooks are rejected before parsing.
+- **Client File** downloads the current editable inputs, latest run, client baseline and saved snapshots in one JSON file. Restoring it replaces the active session and rebuilds results using the saved assumptions and random seed for each run with the current model. Save prepared PDFs separately.
+- **Excel input workbook** transfers the editable inputs for one scenario. Excel uploads are limited to 10 MB. Macros, external links, oversized worksheets and unusually large compressed workbooks are rejected before parsing.
+- **PDF reports** can be prepared in English and Chinese together. Both versions share a report reference and use the selected scenario and value basis.
+- **Display precision** can be switched to the nearest A$10,000. Model calculations, chart coordinates and report exports retain their original precision.
+
+## 🔒 Session privacy
+
+- The app does not use a customer database to retain saved snapshots across browser sessions. **Clear This Session** removes inputs, uploads and saved results from the active session.
+- A Client File can contain names and financial assumptions. It is an unencrypted JSON file. Store and share it as you would any other client record. Client File uploads are limited to 15 MB.
 - Production error details are hidden from public users, while cross-site request protections remain enabled.
 - Do not add secrets to the repository. Store future credentials in `.streamlit/secrets.toml` locally or in Streamlit Community Cloud secrets settings.
 
@@ -76,12 +93,14 @@ The 2026-27 policy scope, exclusions, and modelling assumptions are documented i
 
 ## Results experience
 
-Development on `codex/results-story-v1` starts from the pre-Quick-Model application and keeps the detailed modelling engine intact while simplifying how results are presented.
-
 1. **Interactive deterministic comparison:** compare the current base plan with an adjusted deterministic path using discrete household retirement-timing, current-spending, retirement-spending and net-after-inflation return points. The base inputs are not mutated, linked pension-start ages remain linked, and separately configured pension-start ages remain independent. Equal-height comparison cards place the change prominently on the right, while the chart legend is centred below the plot.
 2. **Four-part planning workspace:** Current Position, Your Plan, Scenario and Model Settings cards open focused content near the top of the sidebar. Person inputs are grouped into aligned name/age, balance/cost-base and income/cap rows.
 3. **Three primary projection views:** Deterministic, Monte Carlo, and Income / Spending / Net Cash Flow remain in the main client results area. The cash-flow view separates employment income, investment income and withdrawals, spending, and taxation. Its net line is calculated before savings and investment allocations, so it represents the amount available for allocation rather than being forced close to zero. Lifecycle labels use lightweight borderless styling consistently across the main charts.
-4. **AI layer (future):** planned capabilities include structured result explanations, a result-aware chatbot, draft client reports, and optional advertising or educational-content drafts. The financial model remains the calculation source of truth, and all externally shared content requires privacy controls, advice-boundary checks and human review.
+4. **Bilingual explanations:** expand the chart explanations and annual cash-flow details to see how the results were calculated. The explanations use model output directly.
+
+## AI roadmap
+
+Planned capabilities include a result-aware chatbox, on-demand explanations of individual fields and reports, adviser-editable English and Chinese report drafts, and optional educational or advertising-content drafts. The Python model remains the source for calculations. AI-assisted features will require privacy controls and human review before client-facing use.
 
 See [RESULTS_AND_AI_ROADMAP.md](RESULTS_AND_AI_ROADMAP.md) for chart definitions, review checks and the staged AI roadmap.
 

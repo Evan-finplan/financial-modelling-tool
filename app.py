@@ -1,12 +1,17 @@
 
 import copy
 import io
+import math
 import re
 from datetime import datetime
+from html import escape
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+
+from client_archive import MAX_ARCHIVE_BYTES, decode_client_archive, encode_client_archive
 
 from debt_analysis import (
     DEBT_STRATEGY_PROFILES,
@@ -14,6 +19,10 @@ from debt_analysis import (
     build_debt_strategy_comparison_df,
 )
 from charts import (
+    DEBT_BALANCE_COLUMNS,
+    DEBT_OFFSET_COLUMNS,
+    add_client_base_overlay,
+    build_cashflow_breakdown,
     create_deterministic_what_if_chart,
     create_deterministic_wealth_chart_comparison,
     create_failure_probability_chart,
@@ -25,6 +34,8 @@ from charts import (
     create_success_rate_comparison_chart,
     create_tax_breakdown_chart,
     create_total_tax_paid_chart,
+    net_debt_series,
+    round_currency_hover,
 )
 
 # Streamlit Cloud can briefly reload app.py before charts.py during a deploy.
@@ -35,6 +46,9 @@ try:
 except ImportError:
     create_cashflow_chart = None
 from model import (
+    MAX_MODEL_AGE,
+    MAX_PROJECTION_YEARS,
+    MIN_MODEL_AGE,
     apply_preset_to_inputs,
     build_failure_probability_by_age,
     build_percentile_table,
@@ -42,15 +56,22 @@ from model import (
     generate_output_warnings,
     get_assumption_presets,
     normalise_contribution_events,
+    normalise_large_expenses,
     run_deterministic_projection,
     run_monte_carlo,
     validate_inputs,
 )
 from module_config import MODULE_DEFAULTS, MODULE_LABELS, active_module_names, apply_module_scope
-from pdf_report import CHART_LABELS, PDF_CHART_KEYS, build_pdf_report_bytes
+from pdf_report import CHART_LABELS, PDF_CHART_KEYS, build_bilingual_report_snapshot
 from results_story import (
+    RETURN_RATE_GROUPS,
+    adjustable_retirement_ages,
     build_deterministic_what_if_frame,
     build_deterministic_what_if_inputs,
+    cashflow_change_drivers,
+    percentile_explanation_points,
+    results_match_run,
+    round_aud_to_ten_thousand,
     summarise_deterministic_what_if,
 )
 from strategy_analysis import (
@@ -160,6 +181,15 @@ def inject_jbwere_styles():
         .compact-app-header p {
             color: var(--jbw-muted);
             margin: 0.25rem 0 0;
+        }
+
+        .st-key-input_stage_cards [data-testid="stColumn"] > [data-testid="stVerticalBlock"] > [data-testid="stElementContainer"] {
+            flex: 1;
+        }
+
+        .st-key-input_stage_cards [data-testid="stButton"],
+        .st-key-input_stage_cards button {
+            height: 100%;
         }
 
         .st-key-input_stage_cards button {
@@ -278,17 +308,48 @@ def inject_jbwere_styles():
             color: var(--jbw-deep-navy);
         }
 
+        .det-comparison-card-group {
+            container-type: inline-size;
+        }
+
+        .det-comparison-card-grid {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 1rem;
+        }
+
+        @container (max-width: 520px) {
+            .det-comparison-card-grid {
+                grid-template-columns: minmax(0, 1fr);
+                gap: 0.65rem;
+            }
+        }
+
         .det-comparison-card {
             min-height: 8.6rem;
             height: 100%;
-            display: grid;
-            grid-template-columns: minmax(0, 1fr) auto;
+            display: flex;
             align-items: center;
-            gap: 1rem;
+            container-type: inline-size;
             background: var(--jbw-sky);
             border-top: 3px solid var(--jbw-navy);
             border-radius: 0 0 8px 8px;
             padding: 1rem 1.15rem;
+        }
+
+        .det-comparison-card__content {
+            width: 100%;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, max-content);
+            align-items: center;
+            gap: 0.55rem 1rem;
+        }
+
+        @container (max-width: 315px) {
+            .det-comparison-card__content {
+                grid-template-columns: minmax(0, 1fr);
+                align-self: start;
+            }
         }
 
         .det-comparison-card__label {
@@ -300,18 +361,18 @@ def inject_jbwere_styles():
 
         .det-comparison-card__value {
             color: var(--jbw-deep-navy);
-            font-size: 1.55rem;
+            font-size: clamp(1rem, 9cqw, 1.55rem);
             font-weight: 650;
             line-height: 1.1;
-            white-space: nowrap;
+            overflow-wrap: anywhere;
         }
 
         .det-comparison-card__delta {
             color: #087A3E;
-            font-size: 1.45rem;
+            font-size: clamp(0.95rem, 8cqw, 1.45rem);
             font-weight: 700;
             line-height: 1;
-            white-space: nowrap;
+            overflow-wrap: anywhere;
             text-align: right;
         }
 
@@ -323,9 +384,100 @@ def inject_jbwere_styles():
             color: #667784;
             font-size: 0.78rem;
             font-weight: 600;
-            letter-spacing: 0.05em;
-            text-transform: uppercase;
-            white-space: nowrap;
+            line-height: 1.25;
+            margin-top: 0.45rem;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail {
+            width: 100%;
+            border-collapse: collapse;
+            color: var(--jbw-deep-navy);
+            font-size: 0.95rem;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail :is(th, td) {
+            padding: 0.42rem 0.75rem;
+            border: 0;
+            background: transparent;
+            text-align: left;
+            vertical-align: top;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail :is(thead th, .cashflow-section th) {
+            background: #f0f5f8;
+            font-weight: 650;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-section th {
+            border-top: 1px solid var(--jbw-grid);
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-line th {
+            padding-inline-start: 1.35rem;
+            font-weight: 400;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-amount {
+            text-align: right;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-subtotal :is(th, td) {
+            font-weight: 650;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-subtotal .cashflow-amount {
+            border-top: 1px solid #8196a7;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-net :is(th, td) {
+            background: var(--jbw-sky);
+            border-top: 1px solid #30516b;
+            font-weight: 700;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-ending .cashflow-amount {
+            border-bottom: 3px double #30516b;
+        }
+
+        [data-testid="stMarkdownContainer"] .cashflow-detail .cashflow-shortfall :is(th, td) {
+            color: #85232a;
+            font-weight: 700;
+        }
+
+        .expense-receipt {
+            padding: 0.75rem;
+            background: #eef6fa;
+            border: 1px solid #c7dae5;
+            border-radius: 6px;
+            color: var(--jbw-deep-navy);
+        }
+
+        .expense-receipt dl {
+            max-height: 9rem;
+            overflow: auto;
+            margin: 0.4rem 0 0;
+        }
+
+        .expense-receipt dl div {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: space-between;
+            gap: 0.1rem 0.65rem;
+            padding-top: 0.32rem;
+            border-top: 1px solid #d5e3eb;
+        }
+
+        .expense-receipt dl div + div {
+            margin-top: 0.32rem;
+        }
+
+        .expense-receipt dd {
+            margin: 0 0 0 auto;
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+            font-weight: 600;
         }
 
         .stButton > button,
@@ -344,6 +496,13 @@ def inject_jbwere_styles():
             color: #FFFFFF !important;
         }
 
+        .stButton > button:disabled,
+        .stDownloadButton > button:disabled {
+            background: #F2F5F8;
+            border-color: #CBD5E1;
+            color: #526675 !important;
+        }
+
         [data-testid="stExpander"],
         [data-testid="stForm"],
         [data-testid="stVerticalBlockBorderWrapper"] {
@@ -354,6 +513,14 @@ def inject_jbwere_styles():
         [data-testid="stAlert"] {
             border-radius: 2px;
             border-left: 4px solid var(--jbw-blue);
+        }
+
+        [data-testid="stAlert"]:has([data-testid="stAlertContentError"]) {
+            border-left-color: #a5262c;
+        }
+
+        [data-testid="stAlertContentError"] p {
+            color: #85232a;
         }
 
         div[data-baseweb="select"] > div,
@@ -386,6 +553,12 @@ def dataframe_to_excel_bytes(dataframes_dict):
     with pd.ExcelWriter(output, engine="openpyxl") as writer:
         for sheet_name, df in dataframes_dict.items():
             df.to_excel(writer, sheet_name=sheet_name, index=False)
+            if sheet_name == "large_expenses" and "note" in df:
+                note_column = int(df.columns.get_loc("note")) + 1
+                for row in range(2, len(df) + 2):
+                    cell = writer.sheets[sheet_name].cell(row, note_column)
+                    if cell.data_type == "f":
+                        cell.data_type = "s"
 
     return output.getvalue()
 
@@ -417,8 +590,13 @@ def render_pdf_export_controls(
     input_warnings,
     output_warnings,
     widget_scope,
+    results_stale=False,
 ):
     st.subheader(t("PDF Report", "PDF 报告"))
+    if results_stale:
+        st.info(t("Run the simulation with the current inputs before preparing a new report.",
+                  "请先用当前输入重新运行模拟，再生成新报告。"))
+        return
     st.caption(t(
         "Tick the charts to include. The report always includes a future outlook, key milestones, headline results, review items and explanatory notes.",
         "请勾选需要导出的图表。报告始终包含未来情况概述、关键节点、核心结果、审阅事项及相关解释。",
@@ -466,8 +644,10 @@ def render_pdf_export_controls(
             "目前未选择图表。PDF 仍会包含未来情况和关键节点的文字摘要。",
         ))
 
+    if not st.button(t("Prepare English and Chinese PDFs", "生成中英文 PDF"), key=f"prepare_pdf_{safe_scope}"):
+        return
     try:
-        pdf_file = build_pdf_report_bytes(
+        snapshot = build_bilingual_report_snapshot(
             selected_result=selected_result,
             comparison_results=comparison_results,
             selected_scenario=selected_scenario,
@@ -475,7 +655,6 @@ def render_pdf_export_controls(
             value_mode=value_mode,
             input_warnings=input_warnings,
             output_warnings=output_warnings,
-            report_language=LANGUAGE_CN if is_cn() else LANGUAGE_EN,
             report_detail=report_detail,
             adviser_notes=st.session_state.get("adviser_notes", ""),
         )
@@ -486,19 +665,33 @@ def render_pdf_export_controls(
         ))
         return
 
-    st.download_button(
-        label=t("Export PDF Report", "一键导出 PDF 报告"),
-        data=pdf_file,
-        file_name=build_export_filename(
-            selected_result["inputs"].get("report_title", ""),
-            "financial_projection_report",
-            selected_scenario,
-            "pdf",
-        ),
-        mime="application/pdf",
-        width="stretch",
-        key=f"download_pdf_{safe_scope}",
-    )
+    reports = st.session_state.setdefault("prepared_pdf_reports", [])
+    reports.append(snapshot)
+    st.success(t(f"Report {snapshot['reference']} is ready in Prepared PDF reports in the sidebar.",
+                 f"报告 {snapshot['reference']} 已生成，可在侧栏「已生成的 PDF 报告」下载。"))
+
+
+def render_prepared_pdf_reports():
+    reports = st.session_state.get("prepared_pdf_reports", [])
+    if not reports:
+        return
+    with st.sidebar.expander(t("Prepared PDF reports", "已生成的 PDF 报告"), expanded=True):
+        st.caption(t("Reports are available for this session. Download both copies to keep them.",
+                     "报告保留在本次会话中。需要长期留存时，请下载两份文件。"))
+        for report in reversed(reports):
+            reference = report["reference"]
+            basis = (t("Present value", "现值") if report["value_mode"] == "Present Value" else
+                     t("Future value", "终值"))
+            st.text(f"{reference} · {report['scenario']} · {basis}")
+            for language, code in (("English", "en"), ("中文", "zh")):
+                st.download_button(
+                    t(f"Download {language} PDF", f"下载{'英文' if code == 'en' else '中文'} PDF"),
+                    report["files"][language],
+                    file_name=f"financial_projection_{reference}_{code}.pdf",
+                    mime="application/pdf",
+                    key=f"prepared_pdf_{reference}_{code}",
+                    on_click="ignore",
+                )
 
 
 # ============================================================
@@ -616,9 +809,29 @@ INPUT_EXCEL_FIELDS = [
     "number_of_simulations",
     "random_seed",
 ]
+SIMULATION_DEPTHS = {"Fast": 300, "Standard": 1000, "Deep": 3000}
+MAX_RANDOM_SEED = 2**53 - 1
 
 
 def _coerce_uploaded_input_value(field_name, value):
+    if field_name == "ui_language":
+        language = "" if pd.isna(value) else str(value).strip()
+        if not language:
+            return st.session_state.ui_language
+        if language not in {LANGUAGE_EN, LANGUAGE_CN}:
+            raise ValueError(t("Use 🇬🇧 English or 🇨🇳 中文.", "请选择 🇬🇧 English 或 🇨🇳 中文。"))
+        return language
+    if field_name == "number_of_simulations" and not pd.isna(value):
+        count = float(value)
+        if not count.is_integer() or not 1 <= count <= max(SIMULATION_DEPTHS.values()):
+            raise ValueError(t("Use a whole number from 1 to 3,000.", "请输入 1 至 3,000 之间的整数。"))
+        return int(count)
+    if field_name == "random_seed" and not pd.isna(value):
+        seed = float(value)
+        if not seed.is_integer() or not 0 <= seed <= MAX_RANDOM_SEED:
+            raise ValueError(t("Use a non-negative whole number within the supported range.", "请输入支持范围内的非负整数。"))
+        return int(seed)
+
     if pd.isna(value):
         return "" if isinstance(defaults.get(field_name, ""), str) else defaults.get(field_name, value)
 
@@ -634,9 +847,20 @@ def _coerce_uploaded_input_value(field_name, value):
             raise ValueError(f"{field_name} must be TRUE or FALSE.")
         return bool(value)
     if isinstance(default_value, int) and not isinstance(default_value, bool):
-        return int(float(value))
+        number = float(value)
+        if not number.is_integer():
+            raise ValueError(t("Enter a whole number.", "请输入整数。"))
+        return int(number)
     if isinstance(default_value, float):
-        return float(value)
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError(t("Enter a finite number.", "请输入有限数值。"))
+        if field_name in {
+            "person1_annual_income", "person2_annual_income",
+            "annual_living_expenses", "retirement_spending",
+        } and number < 0:
+            raise ValueError(t("Enter an amount of zero or more.", "请输入零或正数。"))
+        return number
 
     text_value = str(value).strip()
 
@@ -698,6 +922,7 @@ def build_excel_input_workbook_bytes(include_current_values=True):
     instructions_df = pd.DataFrame([
         {"item": "inputs", "instruction": "Edit the input_value column. Do not rename input_name."},
         {"item": "contribution_schedule", "instruction": "Optional. Use financial_year, person, contribution_type, amount."},
+        {"item": "large_expenses", "instruction": "Optional one-off after-tax spending. Use financial_year, amount, note."},
         {"item": "preset_assumptions", "instruction": "Optional. Keep preset names and columns unchanged."},
         {"item": "percentages", "instruction": "Use decimals for rate assumptions, e.g. 0.03 means 3%. non_super_ownership_person1_pct uses percent value, e.g. 100 means 100%."},
         {"item": "household_mode", "instruction": "Use One Person or Two People."},
@@ -707,11 +932,54 @@ def build_excel_input_workbook_bytes(include_current_values=True):
         "instructions": instructions_df,
         "inputs": input_df,
         "contribution_schedule": contribution_df,
+        "large_expenses": pd.DataFrame(
+            st.session_state.large_expenses if include_current_values else [],
+            columns=["financial_year", "amount", "note"],
+        ),
         "preset_assumptions": preset_df,
     })
 
 
-def apply_uploaded_input_workbook(uploaded_file):
+def parse_uploaded_contribution_schedule(schedule, includes_second_person):
+    columns = ["financial_year", "person", "contribution_type", "amount"]
+    if not schedule.empty and not set(columns).issubset(schedule.columns):
+        raise ValueError(t(
+            "contribution_schedule needs financial_year, person, contribution_type and amount columns.",
+            "contribution_schedule 工作表须包含 financial_year、person、contribution_type 和 amount 列。",
+        ))
+    schedule = schedule.reindex(columns=columns).copy()
+    for row, (year, person, kind, raw_amount) in enumerate(schedule.itertuples(index=False, name=None), start=2):
+        if not includes_second_person and person == "Person 2":
+            continue
+        if str(raw_amount).strip() == "":
+            if all(str(value).strip() == "" for value in (year, person, kind)):
+                continue
+            amount = math.nan
+        else:
+            amount = pd.to_numeric(raw_amount, errors="coerce")
+        if isinstance(raw_amount, (bool, np.bool_)) or not math.isfinite(amount) or amount < 0:
+            raise ValueError(t(
+                f"contribution_schedule, row {row}: Enter a finite, non-negative amount.",
+                f"contribution_schedule 第 {row} 行：请输入有限且非负的供款金额。",
+            ))
+        if amount == 0:
+            continue
+        if not re.fullmatch(r"[0-9]{4}(?:FY|\.0+)?", str(year).upper().replace(" ", "")):
+            raise ValueError(t(
+                f"contribution_schedule, row {row}: Enter a four-digit financial year, such as 2028 or 2028FY.",
+                f"contribution_schedule 第 {row} 行：请输入四位财政年度，例如 2028 或 2028FY。",
+            ))
+        if person not in {"Person 1", "Person 2"} or kind not in {"personal_deductible", "non_concessional"}:
+            raise ValueError(t(
+                f"contribution_schedule, row {row}: Use Person 1 or Person 2 and select personal_deductible or non_concessional.",
+                f"contribution_schedule 第 {row} 行：请选择 Person 1 或 Person 2，供款类型为 personal_deductible 或 non_concessional。",
+            ))
+    return normalise_contribution_events(
+        schedule, household_mode="Two People" if includes_second_person else "One Person",
+    )
+
+
+def apply_uploaded_input_workbook(uploaded_file, *, preserve_inactive_person=False):
     if uploaded_file is None:
         return False, t("Please upload an Excel file first.", "请先上传一个 Excel 文件。")
 
@@ -721,7 +989,11 @@ def apply_uploaded_input_workbook(uploaded_file):
             uploaded_bytes,
             filename=getattr(uploaded_file, "name", ""),
         )
-        workbook = pd.read_excel(safe_workbook, sheet_name=None)
+        with pd.ExcelFile(safe_workbook) as excel:
+            workbook = excel.parse(sheet_name=None)
+            for schedule in ("contribution_schedule", "large_expenses"):
+                if schedule in workbook:
+                    workbook[schedule] = excel.parse(schedule, keep_default_na=False)
     except WorkbookUploadError as exc:
         return False, t(f"Upload rejected: {exc}", f"上传已被拒绝：{exc}")
     except Exception as exc:
@@ -745,9 +1017,10 @@ def apply_uploaded_input_workbook(uploaded_file):
     if "input_name" not in input_df.columns or "input_value" not in input_df.columns:
         return False, t("The inputs sheet must contain input_name and input_value columns.", "inputs 工作表必须包含 input_name 和 input_value 两列。")
 
-    updated_count = 0
+    uploaded_values = {}
     errors = []
     pending_module_values = {}
+    seen_fields = set()
     uploaded_field_names = {
         str(value).strip()
         for value in input_df["input_name"].dropna().tolist()
@@ -756,30 +1029,97 @@ def apply_uploaded_input_workbook(uploaded_file):
         field_name = str(row.get("input_name", "")).strip()
         if not field_name or field_name not in INPUT_EXCEL_FIELDS:
             continue
+        if field_name in seen_fields:
+            errors.append(t(
+                f"{field_name} appears more than once. Keep one row per input.",
+                f"{field_name} 重复出现。每项输入只保留一行。",
+            ))
+            continue
+        seen_fields.add(field_name)
 
         try:
-            uploaded_value = _coerce_uploaded_input_value(
-                field_name,
-                row.get("input_value")
+            uploaded_values[field_name] = _coerce_uploaded_input_value(
+                field_name, row.get("input_value"),
             )
-
-            # ==========================================
-            # Streamlit widget lifecycle safe handling
-            # ==========================================
-
-            if field_name in MODULE_DEFAULTS:
-                pending_module_values[field_name] = uploaded_value
-            elif field_name == "assumption_preset":
-                st.session_state[
-                    "pending_uploaded_assumption_preset"
-                ] = uploaded_value
-            else:
-                st.session_state[field_name] = uploaded_value
-
-            updated_count += 1
-            
         except Exception as exc:
             errors.append(f"{field_name}: {exc}")
+
+    imported_household_mode = uploaded_values.get("household_mode", st.session_state.household_mode)
+    includes_second_person = uploaded_values.get("module_second_person_enabled", imported_household_mode != "One Person")
+    for person in (("person1", "person2") if includes_second_person else ("person1",)):
+        for age_field in ("current_age", "retirement_age", "pension_start_age"):
+            field = f"{person}_{age_field}"
+            if field in uploaded_values and not MIN_MODEL_AGE <= uploaded_values[field] <= MAX_MODEL_AGE:
+                errors.append(t(
+                    f"{field}: Enter an age from {MIN_MODEL_AGE} to {MAX_MODEL_AGE}.",
+                    f"{field}：请输入 {MIN_MODEL_AGE} 至 {MAX_MODEL_AGE} 岁之间的年龄。",
+                ))
+        age_keys = [f"{person}_{field}" for field in ("current_age", "retirement_age", "annual_income")]
+        if any(key in uploaded_values for key in age_keys):
+            current_age, retirement_age, income = [
+                uploaded_values.get(key, st.session_state[key]) for key in age_keys
+            ]
+            if MIN_MODEL_AGE <= retirement_age < current_age and income > 0:
+                errors.append(retirement_income_mismatch(person, current_age, retirement_age))
+    for field, lower, upper in (
+        ("projection_years", 1, MAX_PROJECTION_YEARS),
+        ("start_financial_year", 2000, 9999),
+    ):
+        if field in uploaded_values and not lower <= uploaded_values[field] <= upper:
+            errors.append(t(
+                f"{field}: Enter a whole number from {lower} to {upper}.",
+                f"{field}：请输入 {lower} 至 {upper} 之间的整数。",
+            ))
+
+    contribution_df = None
+    if "contribution_schedule" in workbook:
+        try:
+            contribution_df = parse_uploaded_contribution_schedule(
+                workbook["contribution_schedule"], includes_second_person or preserve_inactive_person,
+            )
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    large_expenses = None
+    if "large_expenses" in workbook:
+        expense_sheet = workbook["large_expenses"]
+        if not {"financial_year", "amount"}.issubset(expense_sheet.columns):
+            errors.append(t(
+                "large_expenses needs financial_year and amount columns.",
+                "large_expenses 工作表须包含 financial_year 和 amount 列。",
+            ))
+        else:
+            try:
+                large_expenses = normalise_large_expenses(expense_sheet.to_dict("records"))
+            except ValueError as exc:
+                excel_row = int(str(exc)) + 1
+                errors.append(t(
+                    f"large_expenses, Excel row {excel_row}: Enter a valid financial year and a positive amount to at most two decimal places.",
+                    f"large_expenses 工作表第 {excel_row} 行：请填写有效财年及正数金额，金额最多保留两位小数。",
+                ))
+
+    preset_df = None
+    if "preset_assumptions" in workbook:
+        try:
+            preset_df = ensure_valid_preset_table_df(workbook["preset_assumptions"], strict=True)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    if errors:
+        issues = "\n".join(f"- {error}" for error in errors[:5])
+        return False, t(
+            f"**Workbook not applied.** Correct the following entries and upload it again.\n\n{issues}",
+            f"**工作簿未应用。** 请更正以下项目后重新上传。\n\n{issues}",
+        )
+
+    st.session_state.update(uploaded_values)
+    if "number_of_simulations" in uploaded_values:
+        count = uploaded_values["number_of_simulations"]
+        st.session_state.simulation_depth = next(
+            (depth for depth, standard_count in SIMULATION_DEPTHS.items() if standard_count == count),
+            "Workbook",
+        )
+        st.session_state.workbook_simulation_count = count if st.session_state.simulation_depth == "Workbook" else None
 
     # Older workbooks pre-date module switches. Infer their intended scope from
     # the existing input fields so importing them does not unexpectedly hide data.
@@ -813,27 +1153,17 @@ def apply_uploaded_input_workbook(uploaded_file):
                 "investment_deductible_offset_balance",
             ]
         )
-    if pending_module_values:
-        st.session_state.pending_uploaded_module_values = pending_module_values
+    st.session_state.update(pending_module_values)
 
-    if errors:
-        return False, t(
-            "Some uploaded inputs could not be applied: " + "; ".join(errors[:5]),
-            "部分上传输入无法应用：" + "; ".join(errors[:5]),
-        )
+    if contribution_df is not None:
+        st.session_state.contribution_events_df = contribution_df
+    if large_expenses is not None:
+        st.session_state.large_expenses = large_expenses
 
-    if "contribution_schedule" in workbook:
-        contribution_df = workbook["contribution_schedule"].copy()
-        st.session_state.contribution_events_df = normalise_contribution_events(
-            contribution_df,
-            household_mode=st.session_state.get("household_mode", "Two People"),
-        )
+    if preset_df is not None:
+        st.session_state.preset_table_df = preset_df
 
-    if "preset_assumptions" in workbook:
-        preset_df = workbook["preset_assumptions"].copy()
-        st.session_state.preset_table_df = ensure_valid_preset_table_df(preset_df)
-
-    if st.session_state.get("household_mode") == "One Person":
+    if st.session_state.get("household_mode") == "One Person" and not preserve_inactive_person:
         st.session_state.person2_name = ""
         st.session_state.person2_current_age = 0
         st.session_state.person2_retirement_age = 0
@@ -855,9 +1185,45 @@ def apply_uploaded_input_workbook(uploaded_file):
     st.session_state.active_result_set_name = "Current Results"
 
     return True, t(
-        f"Uploaded input applied successfully ({updated_count} fields updated). Please review inputs, then run the simulation.",
-        f"上传输入已应用成功（更新 {updated_count} 个字段）。请检查输入后再运行模拟。",
+        f"Uploaded input applied successfully ({len(uploaded_values)} fields updated). Please review inputs, then run the simulation.",
+        f"上传输入已应用成功（更新 {len(uploaded_values)} 个字段）。请检查输入后再运行模拟。",
     )
+
+
+def apply_uploaded_input():
+    # Widget callbacks run before language and other sidebar controls are rendered.
+    ok, message = apply_uploaded_input_workbook(st.session_state.get(session_control_key("input_excel_uploader")))
+    st.session_state.upload_input_feedback = (ok, message)
+    if ok:
+        st.session_state.large_expense_draft_error = None
+        st.session_state.refresh_result_set_selector = True
+        st.session_state.input_import_revision = st.session_state.get("input_import_revision", 0) + 1
+
+
+def input_editor_key(key):
+    revision = st.session_state.get("input_import_revision", 0)
+    return f"{key}_import_{revision}" if revision else key
+
+
+def session_control_key(key):
+    revision = st.session_state.get("session_reset_revision", 0)
+    return f"{key}_session_{revision}" if revision else key
+
+
+def clear_current_session():
+    language = st.session_state.ui_language
+    input_revision = st.session_state.get("input_import_revision", 0) + 1
+    reset_revision = st.session_state.get("session_reset_revision", 0) + 1
+    st.session_state.clear()
+    st.session_state.update({
+        **MODULE_DEFAULTS,
+        "ui_language": language,
+        "input_import_revision": input_revision,
+        "session_reset_revision": reset_revision,
+        "round_result_amounts": False,
+        "refresh_result_set_selector": True,
+        "assumption_preset": "Base Case",
+    })
 
 
 def parse_formatted_number(value, is_percentage=False):
@@ -866,38 +1232,112 @@ def parse_formatted_number(value, is_percentage=False):
     if not text:
         return 0.0
 
-    cleaned = (
-        text.replace("$", "")
-        .replace(",", "")
-        .replace("%", "")
-        .replace(" ", "")
-    )
+    if is_percentage:
+        text = text.removesuffix("%").rstrip()
+    else:
+        text = re.sub(r"^([+-]?)\$\s*", r"\1", text, count=1)
+    text = text.replace("\u00a0", " ").replace("\u202f", " ")
+    integer = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,3}(?: [0-9]{3})+|[0-9]+)"
+    pattern = rf"[+-]?(?:{integer}(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    if re.fullmatch(pattern, text) is None:
+        raise ValueError("Expected one numeric value")
 
-    if cleaned in {"", "-", ".", "-."}:
-        return 0.0
-
-    number = float(cleaned)
+    number = float(text.replace(",", "").replace(" ", ""))
+    if not math.isfinite(number):
+        raise ValueError("Expected a finite number")
     return number / 100.0 if is_percentage else number
 
 
-def currency_text_input(label, value, key, help_text=None):
+input_field_errors = []
+
+
+def retirement_income_mismatch(person, current_age, retirement_age):
+    number = person[-1]
+    return t(
+        f"Person {number}: Retirement age {retirement_age} has already passed (current age {current_age}), "
+        "but annual employment income is above zero. If this person has retired, enter $0 employment income. "
+        "If they are still working, enter a retirement age at or above their current age.",
+        f"人物 {number}：退休年龄为 {retirement_age} 岁，低于当前年龄 {current_age} 岁，但仍填有工作收入。"
+        "如已退休，请将工作收入填为 $0；如仍在工作，请将退休年龄设为当前年龄或之后。",
+    )
+
+
+def model_age_input(person, field):
+    label, help_text = {
+        "current_age": (
+            t("Current Age", "当前年龄"),
+            t("Current age at the start of the projection.", "预测开始时的当前年龄。"),
+        ),
+        "retirement_age": (
+            t("Target Retirement Age", "目标退休年龄"),
+            t("Enter the planned retirement age, or the actual age if already retired.",
+              "请输入计划退休年龄。已经退休的客户请填写实际退休年龄。"),
+        ),
+        "pension_start_age": (
+            t("Pension Start Age", "养老金账户开始年龄"),
+            t("Age when accumulation super starts transferring into pension phase in the model.",
+              "模型中累积阶段的 Super 开始转入养老金账户的年龄。"),
+        ),
+    }[field]
+    state_key = f"{person}_{field}"
+    previous_age = min(max(st.session_state[state_key], MIN_MODEL_AGE), MAX_MODEL_AGE)
+    widget_key = f"{state_key}_input" if field == "current_age" else f"{state_key}_plan_input"
+    age = st.number_input(
+        label, value=float(previous_age), step=1.0, format="%g",
+        key=input_editor_key(widget_key), help=help_text,
+    )
+    if not MIN_MODEL_AGE <= age <= MAX_MODEL_AGE or not age.is_integer():
+        input_field_errors.append(label)
+        st.error(t(
+            f"{label}: Enter a whole number from {MIN_MODEL_AGE} to {MAX_MODEL_AGE}. The previous age is still in use.",
+            f"{label}须为 {MIN_MODEL_AGE} 至 {MAX_MODEL_AGE} 岁之间的整数。系统仍保留上次有效的年龄。",
+        ))
+        return previous_age
+    return int(age)
+
+
+def validate_formatted_input(raw_value, previous_value, label, is_percentage=False):
+    try:
+        return parse_formatted_number(raw_value, is_percentage=is_percentage)
+    except ValueError:
+        input_field_errors.append(label)
+        st.error(t(
+            f"{label}: Enter a valid number. The previous value is still in use.",
+            f"{label}：请输入有效数值。系统仍使用上次有效的数值。",
+        ))
+        return previous_value
+
+
+def currency_text_input(label, value, key, help_text=None, *, allow_negative=False):
+    amount = float(value)
     raw_value = st.text_input(
         label,
-        value=f"${float(value):,.0f}",
-        key=key,
+        value=f"${int(amount):,}" if amount.is_integer() else f"${amount:,}",
+        key=input_editor_key(key),
         help=help_text,
     )
-    return parse_formatted_number(raw_value, is_percentage=False)
+    parsed = validate_formatted_input(raw_value, value, label)
+    if not allow_negative and parsed < 0:
+        input_field_errors.append(label)
+        st.error(t(
+            f"{label} must be zero or greater. Enter a non-negative amount.",
+            f"{label}须为零或正数。请重新输入金额。",
+        ))
+        return value
+    return parsed
 
 
 def percentage_text_input(label, value, key, decimals=0, help_text=None):
+    displayed_value = f"{float(value):.{decimals}%}"
     raw_value = st.text_input(
         label,
-        value=f"{float(value):.{decimals}%}",
-        key=key,
+        value=displayed_value,
+        key=input_editor_key(key),
         help=help_text,
     )
-    return parse_formatted_number(raw_value, is_percentage=True)
+    if raw_value == displayed_value:
+        return float(value)
+    return validate_formatted_input(raw_value, value, label, is_percentage=True)
 
 
 def percentage_number_input(
@@ -914,10 +1354,10 @@ def percentage_number_input(
         f"{label} (%)",
         min_value=float(min_percent),
         max_value=float(max_percent),
-        value=min(max(round(float(value) * 100.0, 1), float(min_percent)), float(max_percent)),
+        value=min(max(float(value) * 100.0, float(min_percent)), float(max_percent)),
         step=0.5,
         format="%.1f",
-        key=key,
+        key=input_editor_key(key),
         help=help_text,
     )
     return float(percent_value) / 100.0
@@ -972,7 +1412,7 @@ def get_default_preset_table_df():
     return pd.DataFrame(rows)
 
 
-def ensure_valid_preset_table_df(df):
+def ensure_valid_preset_table_df(df, *, strict=False):
     default_df = get_default_preset_table_df()
 
     if df is None:
@@ -985,26 +1425,19 @@ def ensure_valid_preset_table_df(df):
         return default_df.copy()
 
     required_columns = list(default_df.columns)
-    if any(col not in df.columns for col in required_columns):
-        return default_df.copy()
-
-    cleaned_df = df[required_columns].copy()
-
-    if len(cleaned_df) != len(default_df):
-        return default_df.copy()
-
-    if cleaned_df["preset"].tolist() != default_df["preset"].tolist():
-        return default_df.copy()
-
-    for col in required_columns:
-        if col == "preset":
-            continue
-        cleaned_df[col] = pd.to_numeric(cleaned_df[col], errors="coerce")
-
-    if cleaned_df.drop(columns=["preset"]).isna().any().any():
-        return default_df.copy()
-
-    return cleaned_df.reset_index(drop=True)
+    if set(required_columns).issubset(df.columns):
+        cleaned_df = df[required_columns].copy()
+        if cleaned_df["preset"].tolist() == default_df["preset"].tolist():
+            numeric_columns = required_columns[1:]
+            cleaned_df[numeric_columns] = cleaned_df[numeric_columns].apply(pd.to_numeric, errors="coerce")
+            if np.isfinite(cleaned_df[numeric_columns].to_numpy(dtype=float)).all():
+                return cleaned_df.reset_index(drop=True)
+    if strict:
+        raise ValueError(t(
+            "preset_assumptions: Keep the preset rows and columns from the template, and enter a finite number in every assumption cell.",
+            "preset_assumptions：请保留模板中的预设行和列，并在每个假设单元格中填写有限数值。",
+        ))
+    return default_df.copy()
 
 
 def preset_table_to_dict(preset_df):
@@ -1156,9 +1589,9 @@ def build_contribution_schedule_export_df(inputs_by_scenario):
 def format_comparison_df(comparison_df):
     df = comparison_df.copy()
     df["success_rate_label"] = df["success_rate"].map(lambda x: f"{x:.1%}")
-    df["median_final_wealth_label"] = df["median_final_wealth"].map(lambda x: f"${x:,.0f}")
-    df["p10_final_wealth_label"] = df["p10_final_wealth"].map(lambda x: f"${x:,.0f}")
-    df["p90_final_wealth_label"] = df["p90_final_wealth"].map(lambda x: f"${x:,.0f}")
+    df["median_final_wealth_label"] = df["median_final_wealth"].map(result_aud)
+    df["p10_final_wealth_label"] = df["p10_final_wealth"].map(result_aud)
+    df["p90_final_wealth_label"] = df["p90_final_wealth"].map(result_aud)
     return df
 
 
@@ -1616,6 +2049,7 @@ def build_current_result_bundle_from_session_state():
         "input_warnings_by_scenario": copy.deepcopy(st.session_state.input_warnings_by_scenario),
         "output_warnings_by_scenario": copy.deepcopy(st.session_state.output_warnings_by_scenario),
         "last_run_inputs_by_scenario": copy.deepcopy(st.session_state.last_run_inputs_by_scenario),
+        "last_run_random_seed": st.session_state.last_run_random_seed,
     }
 
 
@@ -1623,7 +2057,120 @@ def get_active_result_bundle():
     active_name = st.session_state.get("active_result_set_name", "Current Results")
     if active_name == "Current Results":
         return build_current_result_bundle_from_session_state()
+    if active_name == "Client Base Scenario":
+        return st.session_state.client_base_result_bundle
     return st.session_state.get("saved_result_sets", {}).get(active_name)
+
+
+def archive_contents(data):
+    return decode_client_archive(
+        data, max_years=MAX_PROJECTION_YEARS,
+        max_simulations=max(SIMULATION_DEPTHS.values()), max_seed=MAX_RANDOM_SEED,
+    )
+
+
+def download_client_archive(input_workbook):
+    saved_sets = {
+        **st.session_state.saved_result_sets,
+        "Current Results": {
+            "last_run_random_seed": st.session_state.last_run_random_seed,
+            "last_run_inputs_by_scenario": st.session_state.last_run_inputs_by_scenario,
+        } if st.session_state.comparison_results is not None else None,
+        "Client Base Scenario": st.session_state.client_base_result_bundle,
+    }
+    runs = {
+        name: {"seed": bundle["last_run_random_seed"], "scenarios": bundle["last_run_inputs_by_scenario"]}
+        for name, bundle in saved_sets.items() if bundle is not None
+    }
+    preferences = {key: st.session_state[key] for key in (
+        "active_result_set_name", "view_mode", "round_result_amounts", "scenario_mode", "random_seed",
+    )}
+    data = encode_client_archive(input_workbook, runs, preferences)
+    archive_contents(data)
+    return data
+
+
+def replay_archive_run(run):
+    scenarios = run["scenarios"]
+    seed = run["seed"]
+    results = {}
+    input_warnings, output_warnings = {}, {}
+    for name, inputs in scenarios.items():
+        start_year = inputs.get("start_financial_year")
+        if type(start_year) is not int or not 2000 <= start_year <= 9999 or validate_inputs(inputs):
+            raise ValueError("Invalid saved scenario.")
+        result = run_scenario_cached(inputs, seed)
+        results[name] = result
+        input_warnings[name] = generate_input_warnings(inputs)
+        output_warnings[name] = generate_output_warnings(
+            result["summary_df"], result["failure_prob_df"], result["det_df"],
+        )
+    return {
+        "comparison_results": results,
+        "assumption_details_df": build_assumption_details_df(scenarios),
+        "input_summary_df": build_input_summary_df(scenarios),
+        "contribution_schedule_export_df": build_contribution_schedule_export_df(scenarios),
+        "input_warnings_by_scenario": input_warnings,
+        "output_warnings_by_scenario": output_warnings,
+        "last_run_inputs_by_scenario": scenarios,
+        "last_run_random_seed": seed,
+    }
+
+
+def restore_client_archive():
+    uploaded = st.session_state.get(session_control_key("client_archive_uploader"))
+    if uploaded is None:
+        return
+    try:
+        workbook, runs, preferences = archive_contents(uploaded.getvalue())
+        validate_xlsx_upload(workbook, filename="financial_modelling_current_input.xlsx")
+        # Rebuild all snapshots before changing any inputs in the active session.
+        restored = {name: replay_archive_run(run) for name, run in runs.items()}
+    except (WorkbookUploadError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError, IndexError):
+        st.session_state.upload_input_feedback = (False, t(
+            "The client file could not be restored. Check that it was exported by this version of the model.",
+            "无法恢复客户档案。请确认档案由此版本的模型导出。",
+        ))
+        return
+
+    source = io.BytesIO(workbook)
+    source.name = "financial_modelling_current_input.xlsx"
+    ok, message = apply_uploaded_input_workbook(source, preserve_inactive_person=True)
+    if not ok:
+        st.session_state.upload_input_feedback = (False, message)
+        return
+
+    current = restored.pop("Current Results", None)
+    baseline = restored.pop("Client Base Scenario", None)
+    for key in ("comparison_results", "assumption_details_df", "input_summary_df",
+                "contribution_schedule_export_df", "input_warnings_by_scenario",
+                "output_warnings_by_scenario", "last_run_inputs_by_scenario", "last_run_random_seed"):
+        st.session_state[key] = current[key] if current is not None else None
+    st.session_state.client_base_result_bundle = baseline
+    st.session_state.saved_result_sets = restored
+    requested_view = preferences.get("active_result_set_name")
+    available_views = ["Current Results", *restored]
+    if baseline is not None:
+        available_views.append("Client Base Scenario")
+    st.session_state.active_result_set_name = requested_view if requested_view in available_views else "Current Results"
+    st.session_state.workspace_mode = "View Results" if current or baseline or restored else "Edit Inputs"
+    st.session_state.view_mode = "Client View" if preferences.get("view_mode") == "Client View" else "Adviser View"
+    st.session_state.round_result_amounts = preferences.get("round_result_amounts") is True
+    editable_seed = preferences.get("random_seed")
+    if type(editable_seed) is int and 0 <= editable_seed <= MAX_RANDOM_SEED:
+        st.session_state.random_seed = editable_seed
+    mode = preferences.get("scenario_mode")
+    st.session_state.scenario_mode = mode if mode in (
+        "Compare Standard Presets", "Compare Asset Drawdown Strategies", "Compare Debt Repayment Strategies",
+    ) else "Single Scenario"
+    st.session_state.prepared_pdf_reports = []
+    st.session_state.large_expense_draft_error = None
+    st.session_state.refresh_result_set_selector = True
+    st.session_state.input_import_revision = st.session_state.get("input_import_revision", 0) + 1
+    st.session_state.upload_input_feedback = (True, t(
+        f"Client file restored. Rebuilt {len(runs)} result sets.",
+        f"客户档案已恢复，已重建 {len(runs)} 组结果。",
+    ))
 
 
 def save_current_results_snapshot(snapshot_name):
@@ -1634,8 +2181,15 @@ def save_current_results_snapshot(snapshot_name):
     snapshot_name = str(snapshot_name or "").strip()
     if not snapshot_name:
         return False, t("Please enter a name for the saved results.", "请先输入保存结果的名称。")
+    if snapshot_name in {"Current Results", "Client Base Scenario"}:
+        return False, t("Choose a different name for the saved results.", "请为已保存结果选择其他名称。")
 
-    saved_sets = copy.deepcopy(st.session_state.get("saved_result_sets", {}))
+    saved_sets = st.session_state.get("saved_result_sets", {}).copy()
+    if snapshot_name in saved_sets:
+        return False, t(
+            "That result name already exists. Enter a new name to keep both snapshots.",
+            "该结果名称已存在。请输入新名称以保留两个快照。",
+        )
     saved_sets[snapshot_name] = current_bundle
     st.session_state.saved_result_sets = saved_sets
     st.session_state.active_result_set_name = snapshot_name
@@ -1645,10 +2199,12 @@ def save_current_results_snapshot(snapshot_name):
 def rename_saved_results_snapshot(old_name, new_name):
     old_name = str(old_name or "").strip()
     new_name = str(new_name or "").strip()
-    if old_name in {"", "Current Results"}:
+    if old_name in {"", "Current Results", "Client Base Scenario"}:
         return False, t("Select a saved result to rename.", "请选择一个已保存结果进行重命名。")
     if not new_name:
         return False, t("Please enter a new name.", "请输入新名称。")
+    if new_name in {"Current Results", "Client Base Scenario"}:
+        return False, t("Choose a different name for the saved results.", "请为已保存结果选择其他名称。")
 
     saved_sets = copy.deepcopy(st.session_state.get("saved_result_sets", {}))
     if old_name not in saved_sets:
@@ -1663,9 +2219,10 @@ def rename_saved_results_snapshot(old_name, new_name):
     return True, t(f"Renamed to: {new_name}", f"已重命名为：{new_name}")
 
 
-def _discount_factor_for_year(inputs, financial_year_end):
+def _discount_factor_for_year(inputs, financial_year_end, basis_year=None):
     start_fy = int(inputs["start_financial_year"])
-    year_index = max(int(financial_year_end) - start_fy, 0)
+    year_index = (max(int(financial_year_end) - start_fy, 0) if basis_year is None
+                  else int(financial_year_end) - basis_year)
     return (1 + float(inputs.get("inflation_rate", 0.0))) ** year_index
 
 
@@ -1690,19 +2247,20 @@ def _is_currency_like_column(col_name):
         "wealth", "balance", "income", "spending", "expenses", "expense", "tax", "cgt",
         "withdrawal", "drawdown", "earnings", "contribution", "cost_base", "cost base",
         "cash", "amount", "cap space", "transfer", "surplus", "shortfall", "value",
-        "gain", "loss", "accum", "pension",
+        "gain", "loss", "accum", "pension", "equity", "scheduled_loan_payment", "scheduled_principal",
+        "principal_repayment", "sale_proceeds", "debt_interest",
     ]
     return any(token in lowered for token in currency_tokens)
 
 
-def convert_det_df_for_value_mode(det_df, inputs, value_mode):
+def convert_det_df_for_value_mode(det_df, inputs, value_mode, *, basis_year=None):
     df = det_df.copy()
     if value_mode == "Future Value" or df.empty:
         return df
     if "financial_year_end" not in df.columns:
         return df
 
-    discount_factors = df["financial_year_end"].apply(lambda fy: _discount_factor_for_year(inputs, fy))
+    discount_factors = df["financial_year_end"].apply(lambda fy: _discount_factor_for_year(inputs, fy, basis_year))
     for col in df.columns:
         if col == "financial_year_end":
             continue
@@ -1715,51 +2273,47 @@ def convert_det_df_for_value_mode(det_df, inputs, value_mode):
     return df
 
 
-def convert_percentile_df_for_value_mode(percentile_df, inputs, value_mode):
+def convert_percentile_df_for_value_mode(percentile_df, inputs, value_mode, *, basis_year=None):
     df = percentile_df.copy()
     if value_mode == "Future Value" or df.empty or "financial_year_end" not in df.columns:
         return df
-    discount_factors = df["financial_year_end"].apply(lambda fy: _discount_factor_for_year(inputs, fy))
+    discount_factors = df["financial_year_end"].apply(lambda fy: _discount_factor_for_year(inputs, fy, basis_year))
     for col in ["p10", "p50", "p90"]:
         if col in df.columns:
             df[col] = df[col] / discount_factors
     return df
 
 
-def convert_summary_df_for_value_mode(summary_df, inputs, value_mode):
+def convert_summary_df_for_value_mode(summary_df, inputs, value_mode, *, basis_year=None):
     df = summary_df.copy()
     if value_mode == "Future Value" or df.empty or "final_wealth" not in df.columns:
         return df
     projection_horizon_end = int(inputs["start_financial_year"]) + int(inputs["projection_years"]) - 1
-    discount_factor = _discount_factor_for_year(inputs, projection_horizon_end)
+    discount_factor = _discount_factor_for_year(inputs, projection_horizon_end, basis_year)
     df["final_wealth"] = df["final_wealth"] / discount_factor
     return df
-
-
-def convert_comparison_df_for_value_mode(comparison_df, selected_result_inputs, value_mode):
-    df = comparison_df.copy()
-    if value_mode == "Future Value" or df.empty:
-        return df
-    projection_horizon_end = int(selected_result_inputs["start_financial_year"]) + int(selected_result_inputs["projection_years"]) - 1
-    discount_factor = _discount_factor_for_year(selected_result_inputs, projection_horizon_end)
-    for col in ["median_final_wealth", "p10_final_wealth", "p90_final_wealth"]:
-        if col in df.columns:
-            df[col] = df[col] / discount_factor
-    return format_comparison_df(df)
 
 
 def display_value_label(value_mode):
     return t("Present Value", "现值") if value_mode == "Present Value" else t("Future Value", "终值")
 
 
+def require_finite_projection(*frames):
+    for frame in frames:
+        if not np.isfinite(frame.select_dtypes(include="number").to_numpy(dtype=float)).all():
+            raise ArithmeticError("Projection contains non-finite numeric values")
+
+
 @st.cache_data(show_spinner=False, max_entries=20)
 def run_scenario_cached(scenario_inputs, random_seed, cache_version="performance_v2"):
     # Streamlit caches this by input content, so switching view/language/PV/FV does not recalculate.
     det_df = run_deterministic_projection(scenario_inputs)
+    require_finite_projection(det_df)
     summary_df, all_paths_df = run_monte_carlo(
         scenario_inputs,
         random_seed=int(random_seed),
     )
+    require_finite_projection(summary_df, all_paths_df)
     percentile_df = build_percentile_table(all_paths_df)
     failure_prob_df = build_failure_probability_by_age(all_paths_df)
 
@@ -1785,10 +2339,69 @@ def run_scenario_cached(scenario_inputs, random_seed, cache_version="performance
 
 @st.cache_data(show_spinner=False, max_entries=40)
 def run_deterministic_what_if_cached(scenario_inputs, cache_version="results_story_v1"):
-    return run_deterministic_projection(scenario_inputs)
+    det_df = run_deterministic_projection(scenario_inputs)
+    require_finite_projection(det_df)
+    return det_df
 
 
-def render_deterministic_what_if(selected_result, display_det_df, value_mode, widget_scope):
+def aud(value):
+    amount = round(float(value), 2)
+    return f"{'-' if amount < 0 else ''}${abs(amount):,.2f}"
+
+
+def result_amount(value, decimals=0):
+    if st.session_state.get("round_result_amounts", False):
+        return round_aud_to_ten_thousand(value)
+    return round(float(value), decimals)
+
+
+def result_aud(value, decimals=0):
+    if pd.isna(value):
+        return "—"
+    amount = result_amount(value, decimals)
+    places = 0 if st.session_state.get("round_result_amounts", False) else decimals
+    return f"{'-' if amount < 0 else ''}${abs(amount):,.{places}f}"
+
+
+def stage_amount(value):
+    if not math.isfinite(value):
+        return t("Out of range", "超出范围")
+    return f"${value:.3g}" if abs(value) >= 1_000_000_000_000 else f"${value:,.0f}"
+
+
+def round_result_table(frame, amount_columns):
+    if not st.session_state.get("round_result_amounts", False):
+        return frame
+    rounded = frame.copy()
+    for column in amount_columns:
+        rounded[column] = frame[column].map(round_aud_to_ten_thousand, na_action="ignore")
+    return rounded
+
+
+def plot_result_chart(fig, *, monetary_y=False, client_base=None, comparison_metric=None, years=None,
+                      reference_value=None, **kwargs):
+    if (client_base is not None and comparison_metric is not None) or reference_value is not None:
+        add_client_base_overlay(
+            fig, client_base, comparison_metric, t("Client Base Scenario", "客户基础情景"), years,
+            reference_value=reference_value,
+        )
+    if st.session_state.get("round_result_amounts", False):
+        round_currency_hover(fig, monetary_y=monetary_y)
+    st.plotly_chart(fig, **kwargs)
+
+
+def result_value_caption(value_mode):
+    st.caption(t("Projection amounts are in start-year dollars (present value).", "预测金额以起始财年的购买力表示（现值）。")
+               if value_mode == "Present Value" else
+               t("Projection amounts are in dollars of the year shown (future value).", "预测金额以对应财年的货币价值表示（终值）。"))
+    if st.session_state.get("round_result_amounts", False):
+        st.caption(t(
+            "Amounts are rounded individually to the nearest $10,000. Displayed components may differ from the rounded total.",
+            "各项金额分别就近取整到整万澳元，显示的分项相加可能与取整后的合计不同。",
+        ))
+
+
+def render_deterministic_what_if(selected_result, display_det_df, value_mode, widget_scope, client_base=None):
     inputs = selected_result["inputs"]
     base_current_spending = float(inputs["annual_living_expenses"])
     base_retirement_spending = float(inputs["retirement_spending"])
@@ -1806,25 +2419,45 @@ def render_deterministic_what_if(selected_result, display_det_df, value_mode, wi
 
     def reset_controls():
         st.session_state[shift_key] = 0
-        st.session_state[current_spending_key] = int(round(base_current_spending / 1000.0) * 1000)
-        st.session_state[spending_key] = int(round(base_retirement_spending / 1000.0) * 1000)
+        st.session_state[current_spending_key] = base_current_spending
+        st.session_state[spending_key] = base_retirement_spending
         st.session_state[return_key] = 0.0
 
     def spending_points(base_value):
-        return sorted({
+        return sorted({base_value} | {
             max(int(round(base_value * factor / 1000.0) * 1000), 0)
-            for factor in (0.75, 0.90, 1.00, 1.10, 1.25)
+            for factor in (0.75, 0.90, 1.10, 1.25)
         })
 
     current_spending_options = spending_points(base_current_spending)
     retirement_spending_options = spending_points(base_retirement_spending)
-    current_spending_default = int(round(base_current_spending / 1000.0) * 1000)
-    retirement_spending_default = int(round(base_retirement_spending / 1000.0) * 1000)
+    current_spending_default = base_current_spending
+    retirement_spending_default = base_retirement_spending
+    adjustable_ages = adjustable_retirement_ages(inputs)
+    shift_options = [
+        shift for shift in (-3, 0, 3)
+        if shift == 0 or (adjustable_ages and all(
+            current <= retirement + shift <= MAX_MODEL_AGE
+            for current, retirement in adjustable_ages.values()
+        ))
+    ]
+    if st.session_state.get(shift_key, 0) not in shift_options:
+        st.session_state[shift_key] = 0
+    nominal_factor = (1 + inputs["inflation_rate"]) / 100
+    return_options = [
+        change for change in (-2.0, -1.0, 0.0, 1.0, 2.0)
+        if change == 0.0 or all(
+            inputs.get(capital, 0.0) + change * nominal_factor > -1
+            for _, capital in RETURN_RATE_GROUPS
+        )
+    ]
+    if st.session_state.get(return_key, 0.0) not in return_options:
+        st.session_state[return_key] = 0.0
 
     with st.expander(t("Adjust deterministic assumptions", "调整确定性假设"), expanded=False):
         retirement_shift = st.segmented_control(
             t("Household retirement timing", "家庭退休时间"),
-            options=[-3, 0, 3],
+            options=shift_options,
             format_func=lambda value: {
                 -3: t("3 years earlier", "提前 3 年"),
                 0: t("Base timing", "基准时间"),
@@ -1834,27 +2467,39 @@ def render_deterministic_what_if(selected_result, display_det_df, value_mode, wi
             key=shift_key,
             width="stretch",
         )
+        if len(shift_options) < 3:
+            st.caption(t(
+                "Retirement timing can move within the model's age limits. Past retirement dates stay fixed.",
+                "退休时间只能在模型允许的年龄范围内调整。已经发生的退休日期保持不变。",
+            ))
         current_spending = st.select_slider(
             t("Annual current spending", "当前年度支出"),
             options=current_spending_options,
             value=current_spending_default,
-            format_func=lambda value: f"${value:,.0f}",
+            format_func=aud,
             key=current_spending_key,
+            disabled=len(current_spending_options) == 1,
         )
         retirement_spending = st.select_slider(
             t("Annual retirement spending", "退休年度支出"),
             options=retirement_spending_options,
             value=retirement_spending_default,
-            format_func=lambda value: f"${value:,.0f}",
+            format_func=aud,
             key=spending_key,
+            disabled=len(retirement_spending_options) == 1,
         )
         net_return_delta_pct = st.select_slider(
             t("Net return after inflation change", "扣除通胀后的净回报变化"),
-            options=[-2.0, -1.0, 0.0, 1.0, 2.0],
+            options=return_options,
             value=0.0,
             format_func=lambda value: f"{value:+.1f}%",
             key=return_key,
         )
+        if len(return_options) < 5:
+            st.caption(t(
+                "Available changes keep each modelled capital return above −100%.",
+                "可选的调整幅度会让各项资产的资本回报率保持在 −100% 以上。",
+            ))
 
         st.button(
             t("Reset to base plan", "恢复基准方案"),
@@ -1871,7 +2516,14 @@ def render_deterministic_what_if(selected_result, display_det_df, value_mode, wi
         retirement_spending=retirement_spending,
         investment_return_delta=net_return_delta_pct / 100.0,
     )
-    adjusted_det_df = run_deterministic_what_if_cached(adjusted_inputs)
+    try:
+        adjusted_det_df = run_deterministic_what_if_cached(adjusted_inputs)
+    except ArithmeticError:
+        st.error(t(
+            "The adjusted assumptions exceed the supported calculation range. Reduce the amounts or returns and try again.",
+            "调整后的假设超出可计算范围。请降低金额或回报率后重试。",
+        ))
+        return None
     display_adjusted_det_df = convert_det_df_for_value_mode(adjusted_det_df, adjusted_inputs, value_mode)
     summary = summarise_deterministic_what_if(
         display_det_df,
@@ -1881,60 +2533,73 @@ def render_deterministic_what_if(selected_result, display_det_df, value_mode, wi
     )
 
     with st.container(border=True):
-        direction = t("more", "增加") if summary["final_wealth_delta"] >= 0 else t("less", "减少")
-        st.markdown(
-            t(
-                f"**At the end of the projection, the adjusted plan has ${abs(summary['final_wealth_delta']):,.0f} {direction} wealth than the base plan.**",
-                f"**预测期末，调整方案的财富比基准方案{direction} ${abs(summary['final_wealth_delta']):,.0f}。**",
+        final_delta = result_amount(summary["final_wealth_delta"])
+        if summary["final_wealth_delta"] == 0:
+            comparison_headline = t(
+                "The base and adjusted plans have the same final wealth.",
+                "基准方案与调整方案的期末财富相同。",
             )
-        )
-        def render_comparison_card(column, label, value, delta=None, help_text=None):
-            if delta is None:
-                comparison_html = (
-                    f'<div class="det-comparison-card__reference">{t("Reference", "基准")}</div>'
-                )
+        elif final_delta == 0:
+            comparison_headline = t(
+                "The final wealth difference rounds to $0.",
+                "基准方案与调整方案的期末财富差额取整后为 $0。",
+            )
+        else:
+            direction = t("more", "增加") if final_delta > 0 else t("less", "减少")
+            comparison_headline = t(
+                f"At the end of the projection, the adjusted plan has ${abs(final_delta):,.0f} {direction} wealth than the base plan.",
+                f"预测期末，调整方案的财富比基准方案{direction} ${abs(final_delta):,.0f}。",
+            )
+        st.markdown(f"**{comparison_headline}**")
+
+        def comparison_card_html(label, value, delta=None, note=None):
+            displayed_delta = result_amount(delta) if delta is not None else 0
+            if displayed_delta == 0:
+                comparison_html = ""
             else:
                 delta_class = " is-negative" if delta < 0 else ""
                 arrow = "↓" if delta < 0 else "↑"
                 comparison_html = (
                     f'<div class="det-comparison-card__delta{delta_class}">'
-                    f'{arrow}&nbsp;${delta:+,.0f}</div>'
+                    f'{arrow}&nbsp;{"+" if displayed_delta > 0 else "−"}{result_aud(abs(displayed_delta))}</div>'
                 )
-            title_attribute = f' title="{help_text}"' if help_text else ""
-            column.markdown(
-                f"""
-                <div class="det-comparison-card"{title_attribute}>
-                    <div>
-                        <div class="det-comparison-card__label">{label}</div>
-                        <div class="det-comparison-card__value">${value:,.0f}</div>
-                    </div>
-                    {comparison_html}
-                </div>
-                """,
-                unsafe_allow_html=True,
+            display_value = result_aud(value) if value is not None else t("Unavailable", "不适用")
+            note_html = f'<div class="det-comparison-card__reference">{note}</div>' if note else ""
+            return (
+                '<div class="det-comparison-card">'
+                '<div class="det-comparison-card__content"><div>'
+                f'<div class="det-comparison-card__label">{label}</div>'
+                f'<div class="det-comparison-card__value">{display_value}</div>'
+                f'{note_html}</div>{comparison_html}</div></div>'
             )
 
-        result_col1, result_col2, result_col3 = st.columns(3, gap="medium")
-        render_comparison_card(
-            result_col1,
-            t("Adjusted final wealth", "调整方案期末财富"),
-            summary["adjusted_final_wealth"],
-            summary["final_wealth_delta"],
-        )
-        render_comparison_card(
-            result_col2,
-            t("Base final wealth", "基准方案期末财富"),
-            summary["baseline_final_wealth"],
-        )
-        render_comparison_card(
-            result_col3,
-            t("Wealth at adjusted retirement", "调整后退休时财富"),
-            summary["adjusted_retirement_wealth"],
-            summary["retirement_wealth_delta"],
-            t(
-                f"Adjusted household retirement year: FY{summary['adjusted_retirement_year']}",
-                f"调整后的家庭退休年度：FY{summary['adjusted_retirement_year']}",
-            ),
+        retirement_year = summary["adjusted_retirement_year"]
+        retirement_note = f"FY{retirement_year}"
+        if summary["adjusted_retirement_wealth"] is None:
+            retirement_note = (
+                t(f"Already retired at projection start (FY{retirement_year})", f"预测开始前已退休（FY{retirement_year}）")
+                if retirement_year < display_adjusted_det_df["financial_year_end"].iloc[0]
+                else t(f"Outside the projection (FY{retirement_year})", f"退休年份超出预测期（FY{retirement_year}）")
+            )
+        st.markdown(
+            '<div class="det-comparison-card-group"><div class="det-comparison-card-grid">'
+            + comparison_card_html(
+                t("Adjusted final wealth", "调整方案期末财富"),
+                summary["adjusted_final_wealth"],
+                summary["final_wealth_delta"],
+            )
+            + comparison_card_html(
+                t("Base final wealth", "基准方案期末财富"),
+                summary["baseline_final_wealth"],
+            )
+            + comparison_card_html(
+                t("Wealth at adjusted retirement", "调整后退休时财富"),
+                summary["adjusted_retirement_wealth"],
+                summary["retirement_wealth_delta"],
+                note=retirement_note,
+            )
+            + '</div></div>',
+            unsafe_allow_html=True,
         )
 
         comparison_df = build_deterministic_what_if_frame(
@@ -1945,15 +2610,49 @@ def render_deterministic_what_if(selected_result, display_det_df, value_mode, wi
         )
         comparison_fig = create_deterministic_what_if_chart(
             comparison_df,
-            adjusted_inputs,
+            {**adjusted_inputs, "ui_language": st.session_state.ui_language},
             t("Base plan vs adjusted plan", "基准方案与调整方案"),
             composition_df=display_adjusted_det_df,
         )
-        st.plotly_chart(
+        plot_result_chart(
             comparison_fig,
+            client_base=client_base, comparison_metric="wealth", years=display_det_df["financial_year_end"],
             width="stretch",
             key=f"deterministic_what_if_chart_{widget_scope}",
         )
+        with st.expander(t("Explain the plan comparison", "解读方案比较")):
+            result_value_caption(value_mode)
+            changes = []
+            for person, en, zh in (("person1", "Person 1 retirement age", "人物 1 退休年龄"),
+                                   ("person2", "Person 2 retirement age", "人物 2 退休年龄")):
+                if person == "person2" and inputs.get("household_mode") == "One Person":
+                    continue
+                key = f"{person}_retirement_age"
+                if inputs[key] != adjusted_inputs[key]:
+                    changes.append((en, zh, f"{inputs[key]} -> {adjusted_inputs[key]}"))
+            change_count = int(bool(changes))
+            for key, en, zh in (("annual_living_expenses", "Current annual spending", "当前年度支出"),
+                                ("retirement_spending", "Annual retirement spending", "退休年度支出")):
+                if inputs[key] != adjusted_inputs[key]:
+                    changes.append((en, zh, f"{aud(inputs[key])} -> {aud(adjusted_inputs[key])}"))
+                    change_count += 1
+            if net_return_delta_pct:
+                changes.append(("Real return setting (percentage points)", "实际回报率设置（百分点）", f"{net_return_delta_pct:+.1f}"))
+                change_count += 1
+            if changes:
+                st.text("\n".join(f"{t(en, zh)} · {value}" for en, zh, value in changes))
+            else:
+                st.write(t("The adjustment controls are at their base settings.", "调整项均采用基准设置。"))
+            year = int(display_det_df.iloc[-1]["financial_year_end"])
+            base = result_aud(summary["baseline_final_wealth"], 2)
+            adjusted = result_aud(summary["adjusted_final_wealth"], 2)
+            delta = result_aud(summary["final_wealth_delta"], 2)
+            st.markdown(t(f"At FY{year}, projected wealth is {base} in the base plan and {adjusted} in the adjusted plan. Difference (adjusted minus base): {delta}.",
+                          f"FY{year} 期末，基准方案预测财富为 {base}，调整方案为 {adjusted}。差额（调整减基准）为 {delta}。").replace("$", r"\$"))
+            if change_count > 1:
+                st.caption(t("This is the combined effect. To isolate one assumption, change it on its own.",
+                             "这是多项调整的合计影响。若要核对单项影响，可一次只调整一项。"))
+    return {"det_df": display_adjusted_det_df, "summary": summary, "changes": changes}
 
 
 def render_light_input_badges(base_inputs):
@@ -2003,7 +2702,7 @@ def render_live_input_feedback(base_inputs):
                 st.warning(msg)
 
 
-def render_saved_result_comparison_section(saved_result_sets, value_mode):
+def render_saved_result_comparison_section(saved_result_sets, value_mode, client_base=None):
     if len(saved_result_sets) < 2:
         return
 
@@ -2066,7 +2765,10 @@ def render_saved_result_comparison_section(saved_result_sets, value_mode):
             "P90 Final Wealth": right_summary_df["final_wealth"].quantile(0.90),
         },
     ]
-    comparison_table = pd.DataFrame(comparison_rows)
+    comparison_table = round_result_table(
+        pd.DataFrame(comparison_rows),
+        ["Median Final Wealth", "P10 Final Wealth", "P90 Final Wealth"],
+    )
     st.dataframe(
         comparison_table,
         width="stretch",
@@ -2097,7 +2799,8 @@ def render_saved_result_comparison_section(saved_result_sets, value_mode):
         hovermode="x unified",
     )
     fig.update_yaxes(tickprefix="$", separatethousands=True)
-    st.plotly_chart(fig, width="stretch", key="saved_results_compare_chart")
+    plot_result_chart(fig, monetary_y=True, client_base=client_base, comparison_metric="wealth",
+                      years=sorted(combined["financial_year_end"].unique()), width="stretch", key="saved_results_compare_chart")
 
 
 def get_missing_validation_columns(det_df, inputs):
@@ -2196,34 +2899,13 @@ if "ui_language" not in st.session_state:
 
 
 # ============================================================
-# SECTION: UPLOAD LIFECYCLE FIX
-# ============================================================
-
-if "pending_uploaded_assumption_preset" in st.session_state:
-    pending_preset = st.session_state.pop(
-        "pending_uploaded_assumption_preset"
-    )
-
-    if pending_preset in [
-        "Conservative",
-        "Base Case",
-        "Optimistic",
-        "Custom",
-    ]:
-        st.session_state["assumption_preset"] = pending_preset
-
-if "pending_uploaded_module_values" in st.session_state:
-    for module_key, module_value in st.session_state.pop("pending_uploaded_module_values").items():
-        st.session_state[module_key] = bool(module_value)
-
-
-# ============================================================
 # SECTION: SESSION DEFAULTS
 # ============================================================
 
 defaults = {
     "comparison_results": None,
     "saved_result_sets": {},
+    "client_base_result_bundle": None,
     "active_result_set_name": "Current Results",
     "workspace_mode": "Edit Inputs",
     "view_mode": "Adviser View",
@@ -2241,6 +2923,7 @@ defaults = {
     "input_warnings_by_scenario": None,
     "output_warnings_by_scenario": None,
     "last_run_inputs_by_scenario": None,
+    "last_run_random_seed": None,
     "assumption_preset": "Base Case",
     "value_mode": "Future Value",
     "start_financial_year": 2027,
@@ -2249,6 +2932,9 @@ defaults = {
     "household_mode": "Two People",
     **MODULE_DEFAULTS,
     "report_title": "",
+    "large_expenses": [],
+    "large_expense_editor_version": 0,
+    "large_expense_draft_error": None,
     "person1_name": "",
     "person2_name": "",
     "person1_current_age": 45,
@@ -2403,6 +3089,7 @@ if "active_input_stage" not in st.session_state:
 # ============================================================
 
 report_title = st.session_state.report_title
+large_expenses = st.session_state.large_expenses
 person1_name = st.session_state.person1_name
 person2_name = st.session_state.person2_name
 
@@ -2531,7 +3218,7 @@ number_of_simulations = int(st.session_state.number_of_simulations)
 random_seed = int(st.session_state.random_seed)
 contribution_events_df = normalise_contribution_events(
     st.session_state.contribution_events_df.copy(),
-    household_mode=household_mode,
+    household_mode="Two People",
 )
 
 # ============================================================
@@ -2552,18 +3239,15 @@ with st.sidebar:
     # resolved, but it stays here visually: directly below language choice.
     input_editor_slot = st.container(key="sidebar_input_editor")
 
-    if st.button(
+    st.button(
         t("Clear This Session", "清空本次会话"),
         width="stretch",
+        on_click=clear_current_session,
         help=t(
             "Remove all current inputs, uploaded data, simulations and saved result snapshots from this browser session.",
             "清除本次浏览器会话中的所有输入、上传数据、模拟结果及已保存结果快照。",
         ),
-    ):
-        retained_language = st.session_state.ui_language
-        st.session_state.clear()
-        st.session_state.ui_language = retained_language
-        st.rerun()
+    )
 
     with st.expander(t("Privacy for this session", "本次会话隐私说明"), expanded=False):
         st.caption(t(
@@ -2656,6 +3340,15 @@ with st.sidebar:
         ),
     )
 
+    st.toggle(
+        t("Round displayed amounts to $10,000", "显示金额就近取整到万澳元"),
+        key="round_result_amounts",
+        help=t(
+            "Applies to on-screen summaries, chart tooltips and cash-flow details. Inputs, calculations, PDF and Excel exports retain their usual precision.",
+            "适用于页面摘要、图表悬停数值和现金流明细。输入、计算以及 PDF 和 Excel 导出沿用原有精度。",
+        ),
+    )
+
     workspace_options = ["Edit Inputs", "View Results"]
     workspace_mode_label = st.radio(
         t("Workspace", "工作区"),
@@ -2723,7 +3416,10 @@ with st.sidebar:
     ]
     st.session_state.scenario_mode = scenario_mode
 
-    simulation_depth_options = ["Fast", "Standard", "Deep"]
+    simulation_counts = SIMULATION_DEPTHS.copy()
+    if count := st.session_state.get("workbook_simulation_count"):
+        simulation_counts["Workbook"] = count
+    simulation_depth_options = list(simulation_counts)
     simulation_depth = st.radio(
         t("Simulation Depth", "模拟深度"),
         options=simulation_depth_options,
@@ -2733,6 +3429,7 @@ with st.sidebar:
             "Fast": t("Fast", "快速"),
             "Standard": t("Standard", "标准"),
             "Deep": t("Deep", "深度"),
+            "Workbook": t("Workbook", "工作簿"),
         }[option],
         help=t(
             "Fast is best while editing. Standard is suitable for review. Deep is slower and intended for final stress testing.",
@@ -2740,8 +3437,7 @@ with st.sidebar:
         ),
     )
     st.session_state.simulation_depth = simulation_depth
-    simulation_depth_map = {"Fast": 300, "Standard": 1000, "Deep": 3000}
-    number_of_simulations = simulation_depth_map[simulation_depth]
+    number_of_simulations = simulation_counts[simulation_depth]
     st.session_state.number_of_simulations = number_of_simulations
     st.caption(t(f"Monte Carlo simulations: {number_of_simulations:,}", f"蒙特卡洛模拟次数：{number_of_simulations:,}"))
 
@@ -2763,7 +3459,7 @@ with st.sidebar:
                 "non_super_capital_return_std",
                 "inflation_rate",
             ]:
-                st.session_state.pop(f"{field_name}_step_input", None)
+                st.session_state.pop(input_editor_key(f"{field_name}_step_input"), None)
 
     preset_choice = st.selectbox(
         t("Assumption Preset", "假设预设"),
@@ -2807,21 +3503,23 @@ with st.sidebar:
     uploaded_input_file = st.file_uploader(
         t("Upload Input", "上传输入"),
         type=["xlsx"],
-        key="input_excel_uploader",
+        key=session_control_key("input_excel_uploader"),
         help=t(
             "Upload a completed input workbook. Existing results will be cleared after import.",
             "上传填写完成的输入工作簿。导入后当前结果会被清空。",
         ),
     )
-    apply_uploaded_input_button = st.button(
+    st.button(
         t("Apply Uploaded Input", "应用上传输入"),
         width="stretch",
         disabled=(uploaded_input_file is None),
+        on_click=apply_uploaded_input,
     )
 
+    current_workbook = build_excel_input_workbook_bytes(include_current_values=True)
     st.download_button(
         label=t("Download Current Input", "下载当前输入"),
-        data=build_excel_input_workbook_bytes(include_current_values=True),
+        data=current_workbook,
         file_name="financial_modelling_current_input.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         width="stretch",
@@ -2834,18 +3532,25 @@ with st.sidebar:
     st.markdown(f"### {t('Saved Results', '已保存结果')}")
     saved_result_sets = st.session_state.get("saved_result_sets", {})
     available_result_views = ["Current Results"] + list(saved_result_sets.keys())
+    if st.session_state.client_base_result_bundle is not None:
+        available_result_views.insert(1, "Client Base Scenario")
 
     current_active_result_name = st.session_state.get("active_result_set_name", "Current Results")
     if current_active_result_name not in available_result_views:
         current_active_result_name = "Current Results"
-        st.session_state.active_result_set_name = "Current Results"
+    result_selector_key = "active_result_set_name_selector"
+    if st.session_state.get("refresh_result_set_selector"):
+        st.session_state.pop("refresh_result_set_selector")
+        st.session_state[result_selector_key] = current_active_result_name
 
     active_result_set_name = st.selectbox(
         t("Displayed Result Set", "当前显示结果集"),
         options=available_result_views,
-        index=available_result_views.index(current_active_result_name),
-        format_func=lambda option: t("Current Results", "最新结果") if option == "Current Results" else option,
-        key="active_result_set_name_selector",
+        format_func=lambda option: {
+            "Current Results": t("Current Results", "最新结果"),
+            "Client Base Scenario": t("Client Base Scenario", "客户基础情景"),
+        }.get(option, option),
+        key=result_selector_key,
         help=t(
             "Switch between the latest run and any saved snapshots in this session.",
             "可在本次会话中切换查看最新结果与已保存快照。",
@@ -2856,7 +3561,7 @@ with st.sidebar:
     save_result_name = st.text_input(
         t("Save Current Results As", "将当前结果另存为"),
         value=st.session_state.get("save_result_name", ""),
-        key="save_result_name_input",
+        key=session_control_key("save_result_name_input"),
         placeholder=t("e.g. One person test", "例如：单人模式测试"),
     )
     st.session_state.save_result_name = save_result_name
@@ -2867,11 +3572,11 @@ with st.sidebar:
         disabled=(st.session_state.comparison_results is None),
     )
 
-    if active_result_set_name != "Current Results":
+    if active_result_set_name in saved_result_sets:
         rename_result_name = st.text_input(
             t("Rename Selected Saved Result", "重命名当前已保存结果"),
             value=st.session_state.get("rename_result_name", active_result_set_name),
-            key="rename_result_name_input",
+            key=session_control_key("rename_result_name_input"),
         )
         st.session_state.rename_result_name = rename_result_name
 
@@ -2888,25 +3593,58 @@ with st.sidebar:
         rename_button = False
         delete_button = False
 
+    with st.expander(t("Client File", "客户档案")):
+        st.caption(t(
+            "Download a local file with your inputs, client baseline and saved result sets. Restoring replaces this session and rebuilds the results with the saved inputs and random seeds.",
+            "下载本地档案可保存输入、客户基础情景和已保存结果。恢复会替换当前会话，并以档案里的输入和随机种子重建结果。",
+        ))
+        try:
+            client_file = download_client_archive(current_workbook)
+        except (TypeError, ValueError, KeyError):
+            st.warning(t("The current session could not be packaged as a client file.", "当前会话无法打包为客户档案。"))
+        else:
+            st.download_button(
+                t("Download Client File", "下载客户档案"), data=client_file,
+                file_name="retirement_client.json", mime="application/json", width="stretch",
+            )
+        uploaded_client_archive = st.file_uploader(
+            t("Upload Client File", "上传客户档案"), type=["json"],
+            max_upload_size=MAX_ARCHIVE_BYTES // (1024 * 1024),
+            key=session_control_key("client_archive_uploader"),
+        )
+        st.button(
+            t("Restore Client File", "恢复客户档案"), width="stretch",
+            disabled=uploaded_client_archive is None, on_click=restore_client_archive,
+        )
+
     run_button = st.button(t("Run Simulation", "运行模拟"), type="primary", width="stretch")
 
 
-if apply_uploaded_input_button:
-    ok, message = apply_uploaded_input_workbook(uploaded_input_file)
+if upload_feedback := st.session_state.pop("upload_input_feedback", None):
+    ok, message = upload_feedback
     (st.success if ok else st.error)(message)
-    if ok:
-        st.rerun()
+
+if result_action_message := st.session_state.pop("result_action_message", None):
+    st.success(result_action_message)
 
 if save_results_button:
     ok, message = save_current_results_snapshot(save_result_name)
-    (st.success if ok else st.error)(message)
+    if ok:
+        st.session_state.refresh_result_set_selector = True
+        st.session_state.result_action_message = message
+        st.rerun()
+    st.error(message)
 
 if rename_button:
     ok, message = rename_saved_results_snapshot(
         st.session_state.get("active_result_set_name", ""),
         st.session_state.get("rename_result_name", ""),
     )
-    (st.success if ok else st.error)(message)
+    if ok:
+        st.session_state.refresh_result_set_selector = True
+        st.session_state.result_action_message = message
+        st.rerun()
+    st.error(message)
 
 if delete_button:
     selected_name = st.session_state.get("active_result_set_name", "")
@@ -2915,7 +3653,10 @@ if delete_button:
         del saved_sets[selected_name]
         st.session_state.saved_result_sets = saved_sets
         st.session_state.active_result_set_name = "Current Results"
-        st.success(t(f"Deleted saved result: {selected_name}", f"已删除已保存结果：{selected_name}"))
+        st.session_state.refresh_result_set_selector = True
+        st.session_state.result_action_message = t(
+            f"Deleted saved result: {selected_name}", f"已删除已保存结果：{selected_name}",
+        )
         st.rerun()
 
 
@@ -2930,7 +3671,7 @@ st.markdown(
 stage_defaults = {
     "current_position": "person1",
     "your_plan": "projection",
-    "scenario": "simulation",
+    "scenario": "report",
     "model_settings": "returns",
 }
 active_input_stage = st.session_state.get("active_input_stage", "current_position")
@@ -2946,6 +3687,8 @@ def select_input_stage(stage_key):
 
 household_count_label = t("One person", "单人") if is_one_person_mode else t("Two people", "双人")
 household_income = person1_annual_income + (0 if is_one_person_mode else person2_annual_income)
+income_summary = stage_amount(household_income)
+spending_summary = stage_amount(retirement_spending)
 retirement_age_summary = (
     f"{person1_retirement_age}"
     if is_one_person_mode
@@ -2956,18 +3699,19 @@ stage_cards = [
         "current_position",
         t("Step 1 · Current Position", "第 1 步 · 当前状况"),
         household_count_label,
-        t(f"${household_income:,.0f} income", f"收入 ${household_income:,.0f}"),
+        t(f"{income_summary} income", f"收入 {income_summary}"),
     ),
     (
         "your_plan",
         t("Step 2 · Your Plan", "第 2 步 · 你的规划"),
         t(f"Retire at {retirement_age_summary}", f"{retirement_age_summary} 岁退休"),
-        t(f"${retirement_spending:,.0f} p.a.", f"每年 ${retirement_spending:,.0f}"),
+        t(f"{spending_summary} p.a.", f"每年 {spending_summary}"),
     ),
     (
         "scenario",
         t("Step 3 · Scenario", "第 3 步 · 情景"),
-        preset_choice,
+        re.sub(r"([\\`*_\[\]<>])", r"\\\1", report_title[:42]) + ("…" if len(report_title) > 42 else "")
+        if report_title else t("Client Base Scenario", "客户基础情景"),
         t(f"{simulation_depth} simulation", f"{simulation_depth} 模拟"),
     ),
     (
@@ -2977,25 +3721,20 @@ stage_cards = [
         t("Returns & controls", "回报与控制"),
     ),
 ]
-if run_button:
-    st.info(t(
-        "Running deterministic and Monte Carlo projections…",
-        "正在运行确定性预测和蒙特卡洛模拟……",
-    ))
-else:
-    with st.container(key="input_stage_cards"):
-        stage_columns = st.columns(4)
-        for column, (stage_key, stage_title, stage_primary, stage_secondary) in zip(stage_columns, stage_cards):
-            with column:
-                st.button(
-                    f"**{stage_title}**  \n{stage_primary}  \n**{stage_secondary}**",
-                    key=f"input_stage_{stage_key}",
-                    type="primary" if active_input_stage == stage_key else "secondary",
-                    on_click=select_input_stage,
-                    args=(stage_key,),
-                    width="stretch",
-                )
+with st.container(key="input_stage_cards"):
+    stage_columns = st.columns(4)
+    for column, (stage_key, stage_title, stage_primary, stage_secondary) in zip(stage_columns, stage_cards):
+        with column:
+            st.button(
+                f"**{stage_title}**  \n{stage_primary}  \n**{stage_secondary}**",
+                key=f"input_stage_{stage_key}",
+                type="primary" if active_input_stage == stage_key else "secondary",
+                on_click=select_input_stage,
+                args=(stage_key,),
+                width="stretch",
+            )
 
+run_feedback = st.container()
 
 # ============================================================
 # SECTION: ASSUMPTION SETTINGS PANEL
@@ -3025,7 +3764,7 @@ if show_assumption_panel:
 
         preset_table_df = st.data_editor(
             st.session_state.preset_table_df,
-            key="preset_table_editor_panel",
+            key=input_editor_key("preset_table_editor_panel"),
             num_rows="fixed",
             width="stretch",
             hide_index=True,
@@ -3056,6 +3795,7 @@ else:
 section_keys = [
     "report",
     "projection",
+    "large_expenses",
     "person1",
     "household",
     "property_trust",
@@ -3072,9 +3812,13 @@ if module_investment_debt_enabled:
     section_keys.insert(-2, "investment_debt")
 if module_super_enabled:
     section_keys.insert(-2, "contributions")
+if module_non_super_enabled:
+    section_keys.append("cgt_reform")
 
 section_labels = {
-    "report": t("Report", "报告"),
+    "report": t("Name This Scenario", "命名本情景"),
+    "large_expenses": t("Large One-off Expenses", "一次性大额支出"),
+    "cgt_reform": t("2026 Budget CGT Reform", "2026 Budget CGT 改革"),
     "projection": t("Projection", "预测设置"),
     "person1": t("Person 1", "人物 1"),
     "person2": t("Person 2", "人物 2"),
@@ -3083,7 +3827,7 @@ section_labels = {
     "trust": t("Trust", "信托"),
     "cash_surplus": t("Cash Surplus", "现金盈余"),
     "investment_debt": t("Investment Debt", "投资债务"),
-    "contributions": t("Contributions", "缴款设置"),
+    "contributions": t("Contribution Schedule", "缴款计划"),
     "returns": t("Returns", "回报假设"),
     "simulation": t("Simulation", "模拟设置"),
 }
@@ -3122,8 +3866,8 @@ current_section_key = legacy_section_map.get(current_section_key, current_sectio
 
 stage_section_keys = {
     "current_position": ["person1", "person2", "household", "property_trust", "trust", "investment_debt"],
-    "your_plan": ["projection", "contributions", "cash_surplus", "report"],
-    "scenario": ["simulation"],
+    "your_plan": ["projection", "large_expenses", "cash_surplus"],
+    "scenario": ["report", "contributions", "cgt_reform", "simulation"],
     "model_settings": ["returns"],
 }
 available_stage_sections = [
@@ -3142,18 +3886,61 @@ with input_editor_slot:
         options=available_stage_sections,
         index=available_stage_sections.index(current_section_key),
         format_func=lambda key: section_labels[key],
-        key=f"active_input_section_picker_{active_input_stage}",
+        key=session_control_key(f"active_input_section_picker_{active_input_stage}"),
     )
 st.session_state.active_input_section = active_input_section
 
-with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
+if active_input_section == "report":
+    with input_editor_slot:
+        st.subheader(t("Name This Scenario", "命名本情景"))
+        scenario_identity = st.radio(
+            t("Scenario Type", "情景类型"), ["base", "named"],
+            index=1 if report_title else 0,
+            format_func=lambda option: t("Client Base Scenario", "客户基础情景") if option == "base" else t("Custom Name", "自定义名称"),
+            key=input_editor_key("scenario_identity"),
+            horizontal=True,
+        )
+
+with input_editor_slot, st.form(input_editor_key("input_editor_form"), clear_on_submit=False):
     if active_input_section == "report":
-        st.subheader(t("Report", "报告"))
-        report_title = st.text_input(
-            t("Title (Optional)", "标题（可选）"),
-            value=st.session_state.report_title,
-            key="report_title_input",
-            help=t("Used in exports and saved result documentation.", "用于导出文件和已保存结果说明。"),
+        scenario_name_input = ""
+        if scenario_identity == "named":
+            scenario_name_input = st.text_input(
+                t("Custom Scenario Name", "自定义情景名称"),
+                value=st.session_state.report_title,
+                key=input_editor_key("report_title_input"),
+                max_chars=100,
+            )
+        st.caption(t(
+            "A successful Client Base Scenario run replaces the baseline for this session. Named runs compare against it.",
+            "客户基础情景运行成功后会更新本次会话的基线。自定义情景会与该基线比较。",
+        ))
+
+    elif active_input_section == "large_expenses":
+        st.subheader(t("Large One-off Expenses", "一次性大额支出"))
+        st.caption(t(
+            "Amounts are in dollars of the listed year. Use + to add a row. Press Tab to finish editing a cell, then apply the table and check the saved totals.",
+            "请输入支出发生财年的实际金额。点「＋」新增行，按 Tab 确认单元格后应用表格，再核对保存回执。",
+        ))
+        expense_source_df = pd.DataFrame(
+            large_expenses, columns=["financial_year", "amount", "note"],
+        ).astype({"financial_year": "float64", "amount": "float64", "note": "string"})
+        expense_editor_key = input_editor_key(f"large_expenses_editor_{st.session_state.large_expense_editor_version}")
+        expense_draft_df = st.data_editor(
+            expense_source_df, key=expense_editor_key,
+            num_rows="dynamic", hide_index=True, width="stretch",
+            column_config={
+                "financial_year": st.column_config.NumberColumn(
+                    t("FY Ending", "财政年度"), step=1, width=105,
+                    help=t("Enter the financial year ending, e.g. 2028.", "请输入财年结束年份，例如 2028。"),
+                ),
+                "amount": st.column_config.NumberColumn(
+                    t("Amount (AUD)", "金额（澳元）"), step=0.01, format="dollar", width=125,
+                ),
+                "note": st.column_config.TextColumn(
+                    t("Note (Optional)", "备注（可选）"), max_chars=200,
+                ),
+            },
         )
 
     elif active_input_section == "projection":
@@ -3165,6 +3952,7 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                 value=int(st.session_state.start_financial_year),
                 step=1,
                 min_value=2000,
+                max_value=9999,
                 help=t("Financial year end used as year 1 of the projection, e.g. 2027 means 2026/27.", "预测起始财政年度的终点年，例如 2027 表示 2026/27 财年。"),
             )
         with col2:
@@ -3173,11 +3961,11 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                 value=int(st.session_state.projection_years),
                 step=1,
                 min_value=1,
+                max_value=MAX_PROJECTION_YEARS,
                 help=t("How many financial years to project forward.", "向前预测多少个财政年度。"),
             )
         with col3:
             if is_one_person_mode:
-                retirement_spending_trigger = "Either Retired"
                 st.text_input(
                     t("Retirement Spending Trigger", "退休支出触发条件"),
                     value=t("Person 1 Retired", "人物 1 退休后触发"),
@@ -3204,60 +3992,24 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
 
         st.divider()
         st.subheader(t("Retirement Targets", "退休目标"))
+        st.caption(t(
+            f"Enter ages from {MIN_MODEL_AGE} to {MAX_MODEL_AGE}. If someone has already retired, enter the age they actually retired.",
+            f"请输入 {MIN_MODEL_AGE} 至 {MAX_MODEL_AGE} 岁之间的年龄。如果已经退休，请填写实际退休年龄。",
+        ))
         retirement_columns = st.columns(1 if is_one_person_mode else 2)
         with retirement_columns[0]:
             st.markdown(f"#### {t('Person 1', '人物 1')}")
-            person1_retirement_age = st.number_input(
-                t("Target Retirement Age", "目标退休年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person1_retirement_age), 18), 100),
-                step=1,
-                key="person1_retirement_age_plan_input",
-                help=t(
-                    "Employment income stops at this age. Enter an age below current age if already retired.",
-                    "工作收入会在此年龄停止。如已经退休，可输入低于当前年龄的数值。",
-                ),
-            )
-            person1_pension_start_age = st.number_input(
-                t("Pension Start Age", "Pension 开始年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person1_pension_start_age), 18), 100),
-                step=1,
-                key="person1_pension_start_age_plan_input",
-                help=t(
-                    "Age when accumulation super starts transferring into pension phase in the model.",
-                    "模型中 accumulation super 开始转入 pension 阶段的年龄。",
-                ),
-            )
+            person1_retirement_age = model_age_input("person1", "retirement_age")
         if not is_one_person_mode:
             with retirement_columns[1]:
                 st.markdown(f"#### {t('Person 2', '人物 2')}")
-                person2_retirement_age = st.number_input(
-                    t("Target Retirement Age", "目标退休年龄"),
-                    min_value=18,
-                    max_value=100,
-                    value=min(max(int(st.session_state.person2_retirement_age), 18), 100),
-                    step=1,
-                    key="person2_retirement_age_plan_input",
-                    help=t(
-                        "Employment income stops at this age. Enter an age below current age if already retired.",
-                        "工作收入会在此年龄停止。如已经退休，可输入低于当前年龄的数值。",
-                    ),
-                )
-                person2_pension_start_age = st.number_input(
-                    t("Pension Start Age", "Pension 开始年龄"),
-                    min_value=18,
-                    max_value=100,
-                    value=min(max(int(st.session_state.person2_pension_start_age), 18), 100),
-                    step=1,
-                    key="person2_pension_start_age_plan_input",
-                    help=t(
-                        "Age when accumulation super starts transferring into pension phase in the model.",
-                        "模型中 accumulation super 开始转入 pension 阶段的年龄。",
-                    ),
-                )
+                person2_retirement_age = model_age_input("person2", "retirement_age")
+        pension_columns = st.columns(1 if is_one_person_mode else 2)
+        with pension_columns[0]:
+            person1_pension_start_age = model_age_input("person1", "pension_start_age")
+        if not is_one_person_mode:
+            with pension_columns[1]:
+                person2_pension_start_age = model_age_input("person2", "pension_start_age")
 
     elif active_input_section == "person1":
         st.subheader(t("Person 1", "人物 1"))
@@ -3266,18 +4018,11 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
             person1_name = st.text_input(
                 t("Name (Optional)", "姓名（可选）"),
                 value=st.session_state.person1_name,
-                key="person1_name_input",
+                key=input_editor_key("person1_name_input"),
                 help=t("Optional display name used in charts and tables.", "用于图表和表格中的可选显示名称。"),
             )
         with p1_age_col:
-            person1_current_age = st.number_input(
-                t("Current Age", "当前年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person1_current_age), 18), 100),
-                step=1,
-                help=t("Current age at the start of the projection.", "预测开始时的当前年龄。"),
-            )
+            person1_current_age = model_age_input("person1", "current_age")
 
         if module_super_enabled:
             p1_accum_balance_col, p1_accum_cost_col = st.columns(2)
@@ -3337,18 +4082,11 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
             person2_name = st.text_input(
                 t("Name (Optional)", "姓名（可选）"),
                 value=st.session_state.person2_name,
-                key="person2_name_input",
+                key=input_editor_key("person2_name_input"),
                 help=t("Optional display name used in charts and tables.", "用于图表和表格中的可选显示名称。"),
             )
         with p2_age_col:
-            person2_current_age = st.number_input(
-                t("Current Age", "当前年龄"),
-                min_value=18,
-                max_value=100,
-                value=min(max(int(st.session_state.person2_current_age), 18), 100),
-                step=1,
-                help=t("Current age at the start of the projection.", "预测开始时的当前年龄。"),
-            )
+            person2_current_age = model_age_input("person2", "current_age")
 
         if module_super_enabled:
             p2_accum_balance_col, p2_accum_cost_col = st.columns(2)
@@ -3458,10 +4196,9 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                     t("Person 1 Ownership %", "人物 1 持有比例 %"),
                     value="100.0%",
                     disabled=True,
-                    key="non_super_ownership_person1_display",
+                    key=input_editor_key("non_super_ownership_person1_display"),
                     help=t("Single-person mode fixes non-super ownership to 100% Person 1.", "单人模式下非养老金持有比例固定为 Person 1 的 100%。"),
                 )
-                non_super_ownership_person1 = 100.0
             elif module_non_super_enabled:
                 non_super_ownership_person1 = percentage_text_input(
                     t("Person 1 Ownership %", "人物 1 持有比例 %"),
@@ -3540,71 +4277,6 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                     st.session_state.property_estate_reserve,
                     "property_estate_reserve_input",
                 )
-
-        if module_non_super_enabled:
-            st.divider()
-            st.subheader(t("2026 Budget CGT Reform", "2026 Budget CGT 改革"))
-            st.caption(t(
-                "From 2027-28, the pooled model separates deferred pre-1 July 2027 gains from indexed real gains and estimates the Division 119 30% minimum-tax top-up.",
-                "从 2027–28 财年起，汇总资产池会区分 2027年7月1日前递延增值与指数化后的实际增值，并估算 Division 119 的 30% 最低税补税。",
-            ))
-            cgt_reform_enabled = st.checkbox(
-                t("Apply legislated 2026 Budget CGT reform", "应用已立法的 2026 Budget CGT 改革"),
-                value=bool(st.session_state.cgt_reform_enabled),
-            )
-            cg1, cg2, cg3 = st.columns(3)
-            with cg1:
-                cgt_asset_acquired_before_2027 = st.checkbox(
-                    t("Pool held before 1 July 2027", "资产池在 2027年7月1日前已持有"),
-                    value=bool(st.session_state.cgt_asset_acquired_before_2027),
-                )
-                non_super_transition_value_2027 = currency_text_input(
-                    t("Market Value at 30 June 2027", "2027年6月30日市场价值"),
-                    st.session_state.non_super_transition_value_2027,
-                    "non_super_transition_value_2027_input",
-                    help_text=t("Used to split protected pre-reform gains from post-reform real gains.", "用于区分改革前受保护增值与改革后的实际增值。"),
-                )
-            with cg2:
-                non_super_opening_capital_losses = currency_text_input(
-                    t("Opening Carried-Forward Capital Losses", "期初结转资本亏损"),
-                    st.session_state.non_super_opening_capital_losses,
-                    "non_super_opening_capital_losses_input",
-                )
-                cgt_indexation_rate = percentage_text_input(
-                    t("Annual CPI Indexation Estimate", "年度 CPI 指数化估计"),
-                    st.session_state.cgt_indexation_rate,
-                    "cgt_indexation_rate_input",
-                    decimals=2,
-                    help_text=t("Projection estimate only; actual tax calculations use published CPI index numbers.", "仅用于预测；实际报税应使用正式公布的 CPI 指数。"),
-                )
-            with cg3:
-                cgt_asset_category = st.selectbox(
-                    t("CGT Asset Category", "CGT 资产类别"),
-                    options=["Other", "New residential dwelling", "Affordable housing"],
-                    index=["Other", "New residential dwelling", "Affordable housing"].index(st.session_state.cgt_asset_category),
-                )
-                cgt_new_residential_method = st.selectbox(
-                    t("New/Affordable Housing Method", "新建／可负担住房计算方式"),
-                    options=["Indexation and 30% minimum tax", "50% discount"],
-                    index=["Indexation and 30% minimum tax", "50% discount"].index(st.session_state.cgt_new_residential_method),
-                    help=t("Relevant only when the asset category is new residential dwelling or affordable housing.", "仅在资产类别为新建住宅或可负担住房时适用。"),
-                )
-            cge1, cge2 = st.columns(2)
-            with cge1:
-                cgt_held_at_least_12_months = st.checkbox(
-                    t("Asset pool held at least 12 months", "资产池持有至少 12 个月"),
-                    value=bool(st.session_state.cgt_held_at_least_12_months),
-                )
-            with cge2:
-                cgt_minimum_tax_exempt = st.checkbox(
-                    t("Minimum-tax exemption confirmed", "已确认符合最低税豁免"),
-                    value=bool(st.session_state.cgt_minimum_tax_exempt),
-                    help=t("Use only for a confirmed statutory payment-recipient exemption.", "仅在确认符合法定政府付款领取者豁免时使用。"),
-                )
-            st.warning(t(
-                "This is a homogeneous pooled-asset estimate. The 1 July 2027 transition allocation and annual CPI projection must be replaced with actual asset records and published CPI for tax return work.",
-                "这是同质化资产池估算。用于报税时，必须以实际资产记录和正式 CPI 替换 2027年7月1日过渡分配及年度 CPI 预测。",
-            ))
 
     elif active_input_section == "property_trust":
         st.subheader(t("Main Residence", "主住宅"))
@@ -3750,9 +4422,7 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                     help=t("Use only after confirming the statutory housing exception.", "仅在确认符合法定住房例外后使用。"),
                 )
 
-            if is_one_person_mode:
-                residential_property_ownership_person1 = 100.0
-            else:
+            if not is_one_person_mode:
                 residential_property_ownership_person1 = percentage_text_input(
                     t("Person 1 Property Ownership", "人物 1 物业持有比例"),
                     st.session_state.residential_property_ownership_person1_pct / 100.0,
@@ -3775,6 +4445,7 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                     t("Annual Trust Net Income", "年度信托净收入"),
                     st.session_state.discretionary_trust_net_income,
                     "discretionary_trust_net_income_input",
+                    allow_negative=True,
                 )
             with dt2:
                 discretionary_trust_excluded_income = currency_text_input(
@@ -3865,9 +4536,7 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
             t("Trust is subject to the draft minimum tax", "该信托适用最低税草案"),
             value=bool(st.session_state.discretionary_trust_subject_to_minimum_tax),
         )
-        if is_one_person_mode:
-            discretionary_trust_ownership_person1 = 100.0
-        else:
+        if not is_one_person_mode:
             discretionary_trust_ownership_person1 = percentage_text_input(
                 t("Person 1 Trust Distribution", "人物 1 信托分配比例"),
                 st.session_state.discretionary_trust_ownership_person1_pct / 100.0,
@@ -3995,7 +4664,7 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
 
         contribution_events_df = st.data_editor(
             contribution_source_df,
-            key="contribution_events_editor",
+            key=input_editor_key(f"contribution_events_editor_{household_mode}"),
             num_rows="dynamic",
             width="stretch",
             column_config={
@@ -4020,6 +4689,12 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
                 ),
             },
         )
+        if is_one_person_mode:
+            stored_events = st.session_state.contribution_events_df
+            contribution_events_df = pd.concat(
+                [contribution_events_df, stored_events.loc[stored_events["person"] == "Person 2"]],
+                ignore_index=True,
+            )
 
     elif active_input_section == "returns":
         # Model Settings are deliberately editable even when they started from
@@ -4148,6 +4823,71 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
             non_super_capital_return_std = float(selected_values["non_super_capital_return_std"])
             inflation_rate = float(selected_values["inflation_rate"])
 
+    elif active_input_section == "cgt_reform":
+        st.divider()
+        st.subheader(t("2026 Budget CGT Reform", "2026 Budget CGT 改革"))
+        st.caption(t(
+            "From 2027-28, the pooled model separates deferred pre-1 July 2027 gains from indexed real gains and estimates the Division 119 30% minimum-tax top-up.",
+            "从 2027–28 财年起，汇总资产池会区分 2027年7月1日前递延增值与指数化后的实际增值，并估算 Division 119 的 30% 最低税补税。",
+        ))
+        cgt_reform_enabled = st.checkbox(
+            t("Apply legislated 2026 Budget CGT reform", "应用已立法的 2026 Budget CGT 改革"),
+            value=bool(st.session_state.cgt_reform_enabled),
+        )
+        cg1, cg2, cg3 = st.columns(3)
+        with cg1:
+            cgt_asset_acquired_before_2027 = st.checkbox(
+                t("Pool held before 1 July 2027", "资产池在 2027年7月1日前已持有"),
+                value=bool(st.session_state.cgt_asset_acquired_before_2027),
+            )
+            non_super_transition_value_2027 = currency_text_input(
+                t("Market Value at 30 June 2027", "2027年6月30日市场价值"),
+                st.session_state.non_super_transition_value_2027,
+                "non_super_transition_value_2027_input",
+                help_text=t("Used to split protected pre-reform gains from post-reform real gains.", "用于区分改革前受保护增值与改革后的实际增值。"),
+            )
+        with cg2:
+            non_super_opening_capital_losses = currency_text_input(
+                t("Opening Carried-Forward Capital Losses", "期初结转资本亏损"),
+                st.session_state.non_super_opening_capital_losses,
+                "non_super_opening_capital_losses_input",
+            )
+            cgt_indexation_rate = percentage_text_input(
+                t("Annual CPI Indexation Estimate", "年度 CPI 指数化估计"),
+                st.session_state.cgt_indexation_rate,
+                "cgt_indexation_rate_input",
+                decimals=2,
+                help_text=t("Projection estimate only; actual tax calculations use published CPI index numbers.", "仅用于预测；实际报税应使用正式公布的 CPI 指数。"),
+            )
+        with cg3:
+            cgt_asset_category = st.selectbox(
+                t("CGT Asset Category", "CGT 资产类别"),
+                options=["Other", "New residential dwelling", "Affordable housing"],
+                index=["Other", "New residential dwelling", "Affordable housing"].index(st.session_state.cgt_asset_category),
+            )
+            cgt_new_residential_method = st.selectbox(
+                t("New/Affordable Housing Method", "新建／可负担住房计算方式"),
+                options=["Indexation and 30% minimum tax", "50% discount"],
+                index=["Indexation and 30% minimum tax", "50% discount"].index(st.session_state.cgt_new_residential_method),
+                help=t("Relevant only when the asset category is new residential dwelling or affordable housing.", "仅在资产类别为新建住宅或可负担住房时适用。"),
+            )
+        cge1, cge2 = st.columns(2)
+        with cge1:
+            cgt_held_at_least_12_months = st.checkbox(
+                t("Asset pool held at least 12 months", "资产池持有至少 12 个月"),
+                value=bool(st.session_state.cgt_held_at_least_12_months),
+            )
+        with cge2:
+            cgt_minimum_tax_exempt = st.checkbox(
+                t("Minimum-tax exemption confirmed", "已确认符合最低税豁免"),
+                value=bool(st.session_state.cgt_minimum_tax_exempt),
+                help=t("Use only for a confirmed statutory payment-recipient exemption.", "仅在确认符合法定政府付款领取者豁免时使用。"),
+            )
+        st.warning(t(
+            "This is a homogeneous pooled-asset estimate. The 1 July 2027 transition allocation and annual CPI projection must be replaced with actual asset records and published CPI for tax return work.",
+            "这是同质化资产池估算。用于报税时，必须以实际资产记录和正式 CPI 替换 2027年7月1日过渡分配及年度 CPI 预测。",
+        ))
+
     elif active_input_section == "simulation":
         st.subheader(t("Simulation", "模拟设置"))
         st.caption(t(
@@ -4157,7 +4897,9 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
         number_of_simulations = int(st.session_state.number_of_simulations)
         random_seed = st.number_input(
             t("Random Seed", "随机种子"),
-            value=int(st.session_state.random_seed),
+            min_value=0,
+            max_value=MAX_RANDOM_SEED,
+            value=min(max(int(st.session_state.random_seed), 0), MAX_RANDOM_SEED),
             step=1,
         )
         
@@ -4168,7 +4910,71 @@ with input_editor_slot, st.form("input_editor_form", clear_on_submit=False):
         width="stretch",
         on_click=mark_assumption_settings_custom if active_input_section == "returns" else None,
     )
-    if apply_inputs_button:
+    if apply_inputs_button and active_input_section == "report":
+        if scenario_identity == "named" and not scenario_name_input.strip():
+            input_field_errors.append("report_title")
+            st.error(t("Enter a name for this scenario before applying.", "请先输入自定义情景名称，再应用。"))
+        else:
+            report_title = scenario_name_input.strip() if scenario_identity == "named" else ""
+    if active_input_section == "large_expenses":
+        if apply_inputs_button:
+            try:
+                pending_expenses = normalise_large_expenses(expense_draft_df.to_dict("records"))
+            except ValueError as exc:
+                st.session_state.large_expense_draft_error = int(str(exc))
+            else:
+                st.session_state.large_expense_draft_error = None
+                if pending_expenses != large_expenses:
+                    large_expenses = pending_expenses
+                    st.session_state.large_expense_editor_version += 1
+        error_row = st.session_state.large_expense_draft_error
+        if error_row is not None:
+            input_field_errors.append("large_expenses")
+            st.error(t(
+                f"Row {error_row}: Enter a whole financial year from 2000 to 9999 and a positive amount with no more than two decimal places. Correct or delete the row, then apply again.",
+                f"第 {error_row} 行：请输入 2000 至 9999 之间的整数财年及大于零、最多两位小数的金额。请更正或删除该行，再应用输入。",
+            ))
+        if large_expenses:
+            by_year = {}
+            for expense in large_expenses:
+                by_year.setdefault(expense["financial_year"], []).append(expense["amount"])
+            note_count = sum(bool(expense["note"]) for expense in large_expenses)
+            count = len(large_expenses)
+            receipt_title = t(
+                f"Saved expenses: {count} · with notes: {note_count}",
+                f"已保存 {count} 笔支出 · {note_count} 笔有备注",
+            )
+            if error_row is not None:
+                receipt_title = t(f"Previously {receipt_title.lower()}", f"上次{receipt_title}")
+            first_year = int(start_financial_year)
+            last_year = first_year + int(projection_years) - 1
+            groups = []
+            for year, amounts in sorted(by_year.items()):
+                count_label = t(f"{len(amounts)} item" + ("s" if len(amounts) != 1 else ""), f"{len(amounts)} 笔")
+                outside = t(" · Outside projection", " · 超出预测期") if not first_year <= year <= last_year else ""
+                groups.append(
+                    f"<div><dt>FY{year} · {count_label}{outside}</dt><dd>{aud(math.fsum(amounts))}</dd></div>"
+                )
+            st.markdown(
+                f'<div class="expense-receipt" role="status"><strong>{receipt_title}</strong>'
+                '<dl>' + "".join(groups) + '</dl></div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.caption(t("No one-off expenses are saved.", "目前没有已保存的一次性支出。"))
+    if active_input_section in {"projection", "person1"} and person1_retirement_age < person1_current_age and person1_annual_income > 0:
+        input_field_errors.append("person1_retirement_age")
+        st.error(retirement_income_mismatch("person1", person1_current_age, person1_retirement_age).replace("$", r"\$"))
+        person1_current_age = st.session_state.person1_current_age
+        person1_retirement_age = st.session_state.person1_retirement_age
+        person1_annual_income = st.session_state.person1_annual_income
+    if not is_one_person_mode and active_input_section in {"projection", "person2"} and person2_retirement_age < person2_current_age and person2_annual_income > 0:
+        input_field_errors.append("person2_retirement_age")
+        st.error(retirement_income_mismatch("person2", person2_current_age, person2_retirement_age).replace("$", r"\$"))
+        person2_current_age = st.session_state.person2_current_age
+        person2_retirement_age = st.session_state.person2_retirement_age
+        person2_annual_income = st.session_state.person2_annual_income
+    if apply_inputs_button and not input_field_errors:
         st.toast(t("Inputs applied.", "输入已应用。"))
 
 # ============================================================
@@ -4184,6 +4990,7 @@ st.session_state.workspace_mode = workspace_mode
 st.session_state.show_assumption_panel = bool(show_assumption_panel)
 st.session_state.show_live_input_checks = bool(show_live_input_checks)
 st.session_state.report_title = report_title
+st.session_state.large_expenses = large_expenses
 st.session_state.person1_name = person1_name
 st.session_state.person2_name = person2_name
 st.session_state.person1_current_age = int(person1_current_age)
@@ -4286,35 +5093,8 @@ st.session_state.inflation_rate = inflation_rate
 st.session_state.number_of_simulations = int(number_of_simulations)
 st.session_state.random_seed = int(random_seed)
 
-if is_one_person_mode:
-    person2_name = ""
-    person2_current_age = 0
-    person2_retirement_age = 0
-    person2_pension_start_age = 0
-    person2_accum_super_balance = 0.0
-    person2_pension_super_balance = 0.0
-    person2_accum_super_cost_base = 0.0
-    person2_pension_super_cost_base = 0.0
-    person2_transfer_balance_cap = 0.0
-    person2_annual_income = 0.0
-    non_super_ownership_person1 = 100.0
-    retirement_spending_trigger = "Either Retired"
-    if not contribution_events_df.empty:
-        contribution_events_df = contribution_events_df[contribution_events_df["person"] != "Person 2"].reset_index(drop=True)
-
-    st.session_state.person2_name = ""
-    st.session_state.person2_current_age = 0
-    st.session_state.person2_retirement_age = 0
-    st.session_state.person2_pension_start_age = 0
-    st.session_state.person2_accum_super_balance = 0.0
-    st.session_state.person2_pension_super_balance = 0.0
-    st.session_state.person2_accum_super_cost_base = 0.0
-    st.session_state.person2_pension_super_cost_base = 0.0
-    st.session_state.person2_transfer_balance_cap = 0.0
-    st.session_state.person2_annual_income = 0.0
-    st.session_state.non_super_ownership_person1_pct = 100.0
-    st.session_state.retirement_spending_trigger = "Either Retired"
-    st.session_state.contribution_events_df = contribution_events_df.copy()
+if apply_inputs_button and not run_button and not input_field_errors:
+    st.rerun()
 
 # ============================================================
 # SECTION: BASE INPUT MAP
@@ -4322,6 +5102,7 @@ if is_one_person_mode:
 
 base_inputs = {
     "report_title": st.session_state.report_title,
+    "large_expenses": st.session_state.large_expenses,
     "person1_name": st.session_state.person1_name,
     "person2_name": "" if is_one_person_mode else st.session_state.person2_name,
     "start_financial_year": int(st.session_state.start_financial_year),
@@ -4445,7 +5226,7 @@ else:
 # SECTION: RUN LOGIC
 # ============================================================
 
-if run_button:
+def build_scenario_inputs():
     if scenario_mode == "Single Scenario":
         if preset_choice == "Custom":
             scenario_inputs_map = {"Custom": base_inputs.copy()}
@@ -4476,39 +5257,53 @@ if run_button:
             for strategy_name in DEBT_STRATEGY_PROFILES
         }
 
-    scenario_inputs_map = {
+    return {
         scenario_name: apply_module_scope(scenario_inputs)
         for scenario_name, scenario_inputs in scenario_inputs_map.items()
     }
 
+
+scenario_inputs_map = build_scenario_inputs()
+if run_button and st.session_state.large_expense_draft_error is not None:
+    run_feedback.error(t(
+        "Correct the highlighted inputs in the large-expense table and apply them before running the simulation.",
+        "请更正大额支出表格中标出的输入，应用后再运行模拟。",
+    ))
+elif run_button and input_field_errors:
+    run_feedback.error(t(
+        "Correct the highlighted inputs and apply them before running the simulation.",
+        "请更正高亮的输入并应用后，再运行模拟。",
+    ))
+elif run_button:
     all_validation_errors = []
+    for person in (("person1",) if is_one_person_mode else ("person1", "person2")):
+        current_age = base_inputs[f"{person}_current_age"]
+        retirement_age = base_inputs[f"{person}_retirement_age"]
+        if retirement_age < current_age and base_inputs[f"{person}_annual_income"] > 0:
+            all_validation_errors.append(retirement_income_mismatch(person, current_age, retirement_age).replace("$", r"\$"))
     for scenario_name, scenario_inputs in scenario_inputs_map.items():
         scenario_errors = validate_inputs(scenario_inputs)
         for error in scenario_errors:
             all_validation_errors.append(f"[{scenario_name}] {error}")
 
     if all_validation_errors:
-        st.session_state.comparison_results = None
-        st.session_state.assumption_details_df = None
-        st.session_state.input_summary_df = None
-        st.session_state.contribution_schedule_export_df = None
-        st.session_state.input_warnings_by_scenario = None
-        st.session_state.output_warnings_by_scenario = None
-        st.session_state.last_run_inputs_by_scenario = None
-
         for error in all_validation_errors:
-            st.error(error)
+            run_feedback.error(error)
     else:
         comparison_results = {}
         input_warnings_by_scenario = {}
         output_warnings_by_scenario = {}
 
         for scenario_name, scenario_inputs in scenario_inputs_map.items():
-            scenario_result = run_scenario_cached(
-                scenario_inputs,
-                int(random_seed),
-                cache_version="debt_strategy_v1",
-            )
+            try:
+                with run_feedback, st.spinner(t("Running projections…", "正在运行预测……")):
+                    scenario_result = run_scenario_cached(scenario_inputs, int(random_seed))
+            except ArithmeticError:
+                run_feedback.error(t(
+                    f"[{scenario_name}] The inputs exceed the supported calculation range. Reduce the amounts or returns and run again.",
+                    f"［{scenario_name}］输入超出可计算范围。请降低金额或回报率后重新运行。",
+                ))
+                break
 
             input_warnings_by_scenario[scenario_name] = generate_input_warnings(scenario_inputs)
             output_warnings_by_scenario[scenario_name] = generate_output_warnings(
@@ -4519,16 +5314,21 @@ if run_button:
 
             comparison_results[scenario_name] = scenario_result
 
-        st.session_state.comparison_results = comparison_results
-        st.session_state.assumption_details_df = build_assumption_details_df(scenario_inputs_map)
-        st.session_state.input_summary_df = build_input_summary_df(scenario_inputs_map)
-        st.session_state.contribution_schedule_export_df = build_contribution_schedule_export_df(scenario_inputs_map)
-        st.session_state.input_warnings_by_scenario = input_warnings_by_scenario
-        st.session_state.output_warnings_by_scenario = output_warnings_by_scenario
-        st.session_state.last_run_inputs_by_scenario = scenario_inputs_map
-        st.session_state.active_result_set_name = "Current Results"
-        st.session_state.workspace_mode = "View Results"
-        st.rerun()
+        else:
+            st.session_state.comparison_results = comparison_results
+            st.session_state.assumption_details_df = build_assumption_details_df(scenario_inputs_map)
+            st.session_state.input_summary_df = build_input_summary_df(scenario_inputs_map)
+            st.session_state.contribution_schedule_export_df = build_contribution_schedule_export_df(scenario_inputs_map)
+            st.session_state.input_warnings_by_scenario = input_warnings_by_scenario
+            st.session_state.output_warnings_by_scenario = output_warnings_by_scenario
+            st.session_state.last_run_inputs_by_scenario = scenario_inputs_map
+            st.session_state.last_run_random_seed = int(random_seed)
+            if not report_title:
+                st.session_state.client_base_result_bundle = build_current_result_bundle_from_session_state()
+            st.session_state.active_result_set_name = "Current Results"
+            st.session_state.refresh_result_set_selector = True
+            st.session_state.workspace_mode = "View Results"
+            st.rerun()
 
 
 # ============================================================
@@ -4546,30 +5346,40 @@ if active_result_bundle is not None and workspace_mode == "View Results":
     output_warnings_by_scenario = active_result_bundle["output_warnings_by_scenario"]
 
     active_name_display = st.session_state.get("active_result_set_name", "Current Results")
+    results_stale = active_name_display == "Current Results" and not results_match_run(
+        scenario_inputs_map, active_result_bundle["last_run_inputs_by_scenario"],
+        int(random_seed), st.session_state.last_run_random_seed,
+    )
     if active_name_display == "Current Results":
-        st.caption(t("Showing: Current Results", "当前显示：最新结果"))
+        if results_stale:
+            st.warning(t(
+                "Inputs have changed. These results use the last successful simulation. Run the simulation again to update them.",
+                "输入已变更。当前显示上次成功运行的结果，请重新运行模拟以更新。",
+            ))
+        else:
+            st.caption(t("Showing: Current Results", "当前显示：最新结果"))
+    elif active_name_display == "Client Base Scenario":
+        st.caption(t("Showing: Client Base Scenario", "当前显示：客户基础情景"))
     else:
         st.caption(t(f"Showing saved snapshot: {active_name_display}", f"当前显示：已保存快照：{active_name_display}"))
 
     comparison_rows = []
-    det_scenarios_df_list = []
+    scenario_det_frames = {}
+    scenario_summary_frames = {}
     for scenario_name, result in comparison_results.items():
+        inputs = result["inputs"]
+        scenario_det_frames[scenario_name] = convert_det_df_for_value_mode(result["det_df"], inputs, value_mode)
+        scenario_summary_frames[scenario_name] = convert_summary_df_for_value_mode(result["summary_df"], inputs, value_mode)
+        final_wealth = scenario_summary_frames[scenario_name]["final_wealth"]
         comparison_rows.append({
             "scenario": scenario_name,
             "success_rate": result["success_rate"],
-            "median_final_wealth": result["median_final_wealth"],
-            "p10_final_wealth": result["p10_final_wealth"],
-            "p90_final_wealth": result["p90_final_wealth"],
+            "median_final_wealth": final_wealth.median(),
+            "p10_final_wealth": final_wealth.quantile(0.10),
+            "p90_final_wealth": final_wealth.quantile(0.90),
         })
-        temp_det_df = result["det_df"].copy()
-        temp_det_df["scenario"] = scenario_name
-        det_scenarios_df_list.append(temp_det_df)
 
     comparison_df = format_comparison_df(pd.DataFrame(comparison_rows))
-    common_inputs = next(iter(comparison_results.values()))["inputs"]
-    comparison_df = convert_comparison_df_for_value_mode(comparison_df, common_inputs, value_mode)
-    det_scenarios_df = pd.concat(det_scenarios_df_list, ignore_index=True)
-    det_scenarios_df = convert_det_df_for_value_mode(det_scenarios_df, common_inputs, value_mode)
 
     selected_scenario = st.selectbox(
         t("Select Scenario", "选择情景"),
@@ -4577,19 +5387,49 @@ if active_result_bundle is not None and workspace_mode == "View Results":
         key="selected_scenario_results",
     )
     selected_result = comparison_results[selected_scenario]
-    display_det_df = convert_det_df_for_value_mode(selected_result["det_df"], selected_result["inputs"], value_mode)
+    scenario_title = selected_result["inputs"].get("report_title") or t("Client Base Scenario", "客户基础情景")
+    display_det_df = scenario_det_frames[selected_scenario]
+    displayed_years = display_det_df["financial_year_end"]
     display_percentile_df = convert_percentile_df_for_value_mode(selected_result["percentile_df"], selected_result["inputs"], value_mode)
-    display_summary_df = convert_summary_df_for_value_mode(selected_result["summary_df"], selected_result["inputs"], value_mode)
+    display_summary_df = scenario_summary_frames[selected_scenario]
     pdf_selected_result = {
         **selected_result,
         "det_df": display_det_df,
         "percentile_df": display_percentile_df,
         "summary_df": display_summary_df,
     }
+    client_base = None
+    raw_base_det = None
+    comparable_base_det = None
+    if selected_result["inputs"].get("report_title"):
+        baseline_bundle = st.session_state.client_base_result_bundle
+        if baseline_bundle is None:
+            st.info(t("Run the Client Base Scenario to add its comparison lines.", "运行客户基础情景后，图表会显示对应的基线。"))
+        else:
+            baseline_results = baseline_bundle["comparison_results"]
+            baseline = baseline_results.get("Base Case", next(iter(baseline_results.values())))
+            raw_base_det = baseline["det_df"]
+            baseline_inputs = baseline["inputs"]
+            baseline_years = baseline["det_df"]["financial_year_end"]
+            overlapping_years = bool(set(displayed_years).intersection(baseline_years))
+            basis_year = int(displayed_years.iloc[0]) if overlapping_years else None
+            client_base = {
+                **baseline,
+                "det_df": convert_det_df_for_value_mode(baseline["det_df"], baseline_inputs, value_mode, basis_year=basis_year),
+                "percentile_df": convert_percentile_df_for_value_mode(baseline["percentile_df"], baseline_inputs, value_mode, basis_year=basis_year),
+                "summary_df": convert_summary_df_for_value_mode(baseline["summary_df"], baseline_inputs, value_mode, basis_year=basis_year),
+            }
+            pdf_selected_result["client_base"] = client_base
+            if baseline_years.tolist() == displayed_years.tolist():
+                comparable_base_det = baseline["det_df"]
+            if not overlapping_years:
+                st.info(t("The baseline and this scenario have no financial years in common.",
+                          "客户基础情景与本情景没有重叠的财年。"))
+    st.markdown(f"**{escape(scenario_title)}**")
     pdf_comparison_results = {
         scenario_name: {
             **result,
-            "det_df": convert_det_df_for_value_mode(result["det_df"], result["inputs"], value_mode),
+            "det_df": scenario_det_frames[scenario_name],
         }
         for scenario_name, result in comparison_results.items()
     }
@@ -4611,11 +5451,11 @@ if active_result_bundle is not None and workspace_mode == "View Results":
 
         top_col1, top_col2 = st.columns(2)
         top_col1.metric(t("Success Rate", "成功率"), f"{selected_success_rate:.1%}")
-        top_col2.metric(t("Median Final Wealth", "最终财富中位数"), f"${selected_median_final_wealth:,.0f}")
+        top_col2.metric(t("Median Final Wealth", "最终财富中位数"), result_aud(selected_median_final_wealth))
         bottom_col1, bottom_col2, bottom_col3 = st.columns(3)
-        bottom_col1.metric(t("P10 Final Wealth", "P10 最终财富"), f"${selected_p10_final_wealth:,.0f}")
-        bottom_col2.metric(t("P90 Final Wealth", "P90 最终财富"), f"${selected_p90_final_wealth:,.0f}")
-        bottom_col3.metric(t("Spread (P90 - P10)", "区间差值（P90 - P10）"), f"${selected_p90_final_wealth - selected_p10_final_wealth:,.0f}")
+        bottom_col1.metric(t("P10 Final Wealth", "P10 最终财富"), result_aud(selected_p10_final_wealth))
+        bottom_col2.metric(t("P90 Final Wealth", "P90 最终财富"), result_aud(selected_p90_final_wealth))
+        bottom_col3.metric(t("Spread (P90 - P10)", "区间差值（P90 - P10）"), result_aud(selected_p90_final_wealth - selected_p10_final_wealth))
 
         adviser_sections = [
             "Overview",
@@ -4661,7 +5501,7 @@ if active_result_bundle is not None and workspace_mode == "View Results":
         st.session_state.adviser_result_section = adviser_result_section
 
         if adviser_result_section == "Overview":
-            render_saved_result_comparison_section(st.session_state.get("saved_result_sets", {}), value_mode)
+            render_saved_result_comparison_section(st.session_state.get("saved_result_sets", {}), value_mode, client_base)
             render_assumption_details(assumption_details_df)
             render_warning_sections(input_warnings_by_scenario, output_warnings_by_scenario, view_mode)
 
@@ -4673,11 +5513,15 @@ if active_result_bundle is not None and workspace_mode == "View Results":
 
             success_fig = create_success_rate_comparison_chart(comparison_df)
             success_fig.update_layout(title=t("Success Rate by Scenario", "各情景成功率"), xaxis_title=t("Scenario", "情景"), yaxis_title=t("Success Rate", "成功率"))
-            st.plotly_chart(success_fig, width="stretch", key="success_rate_comparison")
+            plot_result_chart(success_fig, client_base=client_base if comparable_base_det is not None else None,
+                              comparison_metric="success_rate",
+                              width="stretch", key="success_rate_comparison")
 
             median_fig = create_median_wealth_comparison_chart(comparison_df)
             median_fig.update_layout(title=t("Median Final Wealth by Scenario", "各情景最终财富中位数"), xaxis_title=t("Scenario", "情景"), yaxis_title=t("Median Final Wealth", "最终财富中位数"))
-            st.plotly_chart(median_fig, width="stretch", key="median_wealth_comparison")
+            plot_result_chart(median_fig, client_base=client_base if comparable_base_det is not None else None,
+                              comparison_metric="median_comparison",
+                              width="stretch", key="median_wealth_comparison")
 
         elif adviser_result_section == "Strategy Comparison":
             st.subheader(t("Strategy Comparison", "策略对比"))
@@ -4693,7 +5537,7 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                 display_strategy_df = strategy_df.copy()
                 display_strategy_df["failure_probability"] = display_strategy_df["failure_probability"].map(lambda value: f"{value:.1%}")
                 for column in ["after_tax_cashflow", "retirement_wealth", "final_wealth", "final_wealth_delta", "cumulative_tax", "cumulative_tax_delta"]:
-                    display_strategy_df[column] = display_strategy_df[column].map(lambda value: f"${value:,.0f}")
+                    display_strategy_df[column] = display_strategy_df[column].map(result_aud)
                 display_strategy_df["first_advantage_year"] = display_strategy_df["first_advantage_year"].map(lambda value: "-" if pd.isna(value) else f"FY{int(value)}")
                 display_strategy_df["break_even_year"] = display_strategy_df["break_even_year"].map(lambda value: "-" if pd.isna(value) else f"FY{int(value)}")
                 display_strategy_df = display_strategy_df.rename(columns={
@@ -4713,6 +5557,17 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                 st.dataframe(display_strategy_df, width="stretch", hide_index=True)
 
                 sc1, sc2 = st.columns(2)
+                benchmark_wealth_delta = benchmark_tax_delta = None
+                if comparable_base_det is not None:
+                    reference = strategy_df.iloc[0]
+                    benchmark_wealth_delta = (
+                        comparable_base_det["total_wealth"].iloc[-1]
+                        - (reference["final_wealth"] - reference["final_wealth_delta"])
+                    )
+                    benchmark_tax_delta = (
+                        comparable_base_det["total_tax_paid"].sum()
+                        - (reference["cumulative_tax"] - reference["cumulative_tax_delta"])
+                    )
                 with sc1:
                     wealth_delta_fig = px.bar(
                         strategy_df,
@@ -4722,7 +5577,8 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                         title=t("Final Wealth Difference vs Base Case", "最终财富相对 Base Case 的差异"),
                     )
                     wealth_delta_fig.update_layout(showlegend=False, xaxis_title=t("Scenario", "情景"), yaxis_title=t("Difference", "差异"))
-                    st.plotly_chart(wealth_delta_fig, width="stretch", key="strategy_final_wealth_delta")
+                    plot_result_chart(wealth_delta_fig, monetary_y=True, reference_value=benchmark_wealth_delta,
+                                      width="stretch", key="strategy_final_wealth_delta")
                 with sc2:
                     tax_delta_fig = px.bar(
                         strategy_df,
@@ -4732,7 +5588,8 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                         title=t("Cumulative Tax Difference vs Base Case", "累计税款相对 Base Case 的差异"),
                     )
                     tax_delta_fig.update_layout(showlegend=False, xaxis_title=t("Scenario", "情景"), yaxis_title=t("Difference", "差异"))
-                    st.plotly_chart(tax_delta_fig, width="stretch", key="strategy_tax_delta")
+                    plot_result_chart(tax_delta_fig, monetary_y=True, reference_value=benchmark_tax_delta,
+                                      width="stretch", key="strategy_tax_delta")
 
                 st.subheader(t("Key Assumption Changes", "关键假设变化"))
                 st.dataframe(assumption_change_df, width="stretch", hide_index=True)
@@ -4766,7 +5623,7 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                     "final_wealth",
                     "final_wealth_delta",
                 ]:
-                    display_debt_df[column] = display_debt_df[column].map(lambda value: f"${value:,.0f}")
+                    display_debt_df[column] = display_debt_df[column].map(result_aud)
                 display_debt_df["failure_probability"] = display_debt_df["failure_probability"].map(lambda value: f"{value:.1%}")
                 for column in ["non_deductible_debt_free_year", "deductible_debt_free_year", "property_loan_free_year", "home_loan_free_year"]:
                     display_debt_df[column] = display_debt_df[column].map(lambda value: "-" if pd.isna(value) else f"FY{int(value)}")
@@ -4802,7 +5659,9 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                         title=t("Cumulative Debt Interest", "累计债务利息"),
                     )
                     interest_fig.update_layout(showlegend=False, xaxis_title=t("Scenario", "情景"), yaxis_title=t("Interest", "利息"))
-                    st.plotly_chart(interest_fig, width="stretch", key="debt_strategy_interest")
+                    plot_result_chart(interest_fig, monetary_y=True,
+                                      reference_value=None if comparable_base_det is None else comparable_base_det["total_debt_interest"].sum(),
+                                      width="stretch", key="debt_strategy_interest")
                 with dc2:
                     debt_fig = px.bar(
                         debt_df,
@@ -4813,19 +5672,12 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                         labels={"value": t("Debt", "债务"), "variable": t("Debt Type", "债务类别")},
                     )
                     debt_fig.update_layout(xaxis_title=t("Scenario", "情景"), yaxis_title=t("Debt", "债务"))
-                    st.plotly_chart(debt_fig, width="stretch", key="debt_strategy_ending_debt")
+                    plot_result_chart(debt_fig, monetary_y=True,
+                                      reference_value=None if comparable_base_det is None else sum(
+                                          comparable_base_det.iloc[-1].get(field, 0) for field in DEBT_BALANCE_COLUMNS
+                                      ), width="stretch", key="debt_strategy_ending_debt")
 
-                debt_path_columns = [
-                    "financial_year_end",
-                    "non_deductible_debt_balance",
-                    "residential_property_loan_balance",
-                    "main_residence_loan_balance",
-                    "investment_deductible_debt_balance",
-                    "non_deductible_offset_balance",
-                    "deductible_offset_balance",
-                    "main_residence_offset_balance",
-                    "investment_deductible_offset_balance",
-                ]
+                debt_path_columns = ["financial_year_end", *DEBT_BALANCE_COLUMNS, *DEBT_OFFSET_COLUMNS]
                 path_frames = []
                 for scenario_name, result in comparison_results.items():
                     available = [column for column in debt_path_columns if column in result["det_df"].columns]
@@ -4834,16 +5686,7 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                     path_frames.append(path)
                 if path_frames:
                     debt_paths = pd.concat(path_frames, ignore_index=True)
-                    debt_paths["net_debt"] = (
-                        debt_paths.get("non_deductible_debt_balance", 0)
-                        + debt_paths.get("residential_property_loan_balance", 0)
-                        + debt_paths.get("main_residence_loan_balance", 0)
-                        + debt_paths.get("investment_deductible_debt_balance", 0)
-                        - debt_paths.get("non_deductible_offset_balance", 0)
-                        - debt_paths.get("deductible_offset_balance", 0)
-                        - debt_paths.get("main_residence_offset_balance", 0)
-                        - debt_paths.get("investment_deductible_offset_balance", 0)
-                    )
+                    debt_paths["net_debt"] = net_debt_series(debt_paths)
                     debt_path_fig = px.line(
                         debt_paths,
                         x="financial_year_end",
@@ -4852,41 +5695,55 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                         title=t("Net Debt Projection", "净债务预测"),
                     )
                     debt_path_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Net Debt", "净债务"))
-                    st.plotly_chart(debt_path_fig, width="stretch", key="debt_strategy_paths")
+                    debt_baseline = None if client_base is None else {**client_base, "det_df": raw_base_det}
+                    plot_result_chart(debt_path_fig, monetary_y=True, client_base=debt_baseline,
+                                      comparison_metric="net_debt", years=displayed_years,
+                                      width="stretch", key="debt_strategy_paths")
 
         elif adviser_result_section == "Wealth Charts":
             st.subheader(t("Wealth Charts", "财富图表"))
-            det_all_fig = create_deterministic_wealth_chart_comparison(det_scenarios_df, common_inputs)
+            det_scenarios_df = pd.concat([
+                det.assign(scenario=name) for name, det in scenario_det_frames.items()
+            ], ignore_index=True)
+            det_all_fig = create_deterministic_wealth_chart_comparison(det_scenarios_df, selected_result["inputs"])
             det_all_fig.update_layout(title=t("Deterministic Total Wealth Projection", "确定性总财富预测"), xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Total Wealth", "总财富"))
-            st.plotly_chart(det_all_fig, width="stretch", key=chart_key("deterministic_all", selected_scenario, view_mode, "adviser_lazy"))
+            plot_result_chart(det_all_fig, client_base=client_base, comparison_metric="wealth", years=displayed_years,
+                              width="stretch", key=chart_key("deterministic_all", selected_scenario, view_mode, "adviser_lazy"))
 
             income_spending_fig = create_income_vs_spending_chart(display_det_df, selected_result["inputs"], t(f"Income vs Spending - {selected_scenario}", f"收入与支出 - {selected_scenario}"))
             income_spending_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Annual Amount", "年度金额"))
-            st.plotly_chart(income_spending_fig, width="stretch", key=chart_key("income_spending", selected_scenario, view_mode, "adviser_lazy"))
+            plot_result_chart(income_spending_fig, client_base=client_base, comparison_metric="spending", years=displayed_years,
+                              width="stretch", key=chart_key("income_spending", selected_scenario, view_mode, "adviser_lazy"))
 
         elif adviser_result_section == "Monte Carlo":
             st.subheader(t("Monte Carlo", "蒙特卡洛"))
             percentile_fig = create_percentile_paths_chart(display_percentile_df, selected_result["inputs"], t(f"Monte Carlo Percentile Paths - {selected_scenario}", f"蒙特卡洛百分位路径 - {selected_scenario}"))
             percentile_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Total Wealth", "总财富"))
-            st.plotly_chart(percentile_fig, width="stretch", key=chart_key("percentile", selected_scenario, view_mode, "adviser_lazy"))
+            plot_result_chart(percentile_fig, client_base=client_base, comparison_metric="percentile", years=displayed_years,
+                              width="stretch", key=chart_key("percentile", selected_scenario, view_mode, "adviser_lazy"))
 
             failure_fig = create_failure_probability_chart(selected_result["failure_prob_df"], selected_result["inputs"], t(f"Cumulative Probability of Running Out of Money - {selected_scenario}", f"资金耗尽累计概率 - {selected_scenario}"))
             failure_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Failure Probability", "资金耗尽概率"))
-            st.plotly_chart(failure_fig, width="stretch", key=chart_key("failure", selected_scenario, view_mode, "adviser_lazy"))
+            plot_result_chart(failure_fig, client_base=client_base, comparison_metric="failure", years=displayed_years,
+                              width="stretch", key=chart_key("failure", selected_scenario, view_mode, "adviser_lazy"))
 
             histogram_fig = create_histogram(display_summary_df, show_p10=True, show_p50=True, show_p90=True, title_text=t(f"Distribution of Final Wealth - {selected_scenario}", f"最终财富分布 - {selected_scenario}"))
             histogram_fig.update_layout(xaxis_title=t("Final Wealth", "最终财富"), yaxis_title=t("Frequency", "次数"))
-            st.plotly_chart(histogram_fig, width="stretch", key=chart_key("histogram", selected_scenario, view_mode, "adviser_lazy"))
+            histogram_base = client_base if client_base is not None and displayed_years.iloc[-1] == baseline_years.iloc[-1] else None
+            plot_result_chart(histogram_fig, client_base=histogram_base, comparison_metric="histogram",
+                              width="stretch", key=chart_key("histogram", selected_scenario, view_mode, "adviser_lazy"))
 
         elif adviser_result_section == "Tax":
             st.subheader(t("Tax", "税务"))
             tax_breakdown_fig = create_tax_breakdown_chart(display_det_df, selected_result["inputs"], t(f"Tax Breakdown - {selected_scenario}", f"税务明细 - {selected_scenario}"))
             tax_breakdown_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Annual Tax", "年度税款"))
-            st.plotly_chart(tax_breakdown_fig, width="stretch", key=chart_key("tax_breakdown", selected_scenario, view_mode, "adviser_lazy"))
+            plot_result_chart(tax_breakdown_fig, client_base=client_base, comparison_metric="tax", years=displayed_years,
+                              width="stretch", key=chart_key("tax_breakdown", selected_scenario, view_mode, "adviser_lazy"))
 
             total_tax_fig = create_total_tax_paid_chart(display_det_df, selected_result["inputs"], t(f"Total Tax Paid - {selected_scenario}", f"总税款 - {selected_scenario}"))
             total_tax_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Annual Tax", "年度税款"))
-            st.plotly_chart(total_tax_fig, width="stretch", key=chart_key("total_tax", selected_scenario, view_mode, "adviser_lazy"))
+            plot_result_chart(total_tax_fig, client_base=client_base, comparison_metric="tax", years=displayed_years,
+                              width="stretch", key=chart_key("total_tax", selected_scenario, view_mode, "adviser_lazy"))
 
             if selected_result["inputs"].get("module_property_enabled", False) or selected_result["inputs"].get("module_trust_enabled", False):
                 st.subheader(t("Residential Property & Trust Tax Detail", "住宅物业与信托税务明细"))
@@ -4921,15 +5778,16 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                     selected_result["inputs"],
                     t(f"Cash Flow - {selected_scenario}", f"现金流 - {selected_scenario}"),
                 )
-                st.plotly_chart(
+                plot_result_chart(
                     cashflow_fig,
+                    client_base=client_base, comparison_metric="adviser_cashflow", years=displayed_years,
                     width="stretch",
                     key=chart_key("cashflow", selected_scenario, view_mode, "adviser_lazy"),
                 )
 
             adviser_cashflow_df = build_adviser_cashflow_df(display_det_df)
             st.subheader(t("Adviser Cashflow Summary", "顾问现金流摘要"))
-            st.dataframe(adviser_cashflow_df, width="stretch")
+            st.dataframe(round_result_table(adviser_cashflow_df, adviser_cashflow_df.columns.drop("Year")), width="stretch")
 
             adviser_cashflow_asset_movement_tax_df = build_adviser_cashflow_asset_movement_tax_df(display_det_df, selected_result["inputs"])
             st.subheader(t("Cashflow, Net Asset Movement & Income Tax by Person", "现金流、净资产变动与个人所得税明细"))
@@ -4937,7 +5795,10 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                 "This table separates cashflow, net asset movement, and total income tax per person for adviser review.",
                 "该表将现金流、净资产变动以及每个人的总所得税拆开，供顾问审阅。",
             ))
-            st.dataframe(adviser_cashflow_asset_movement_tax_df, width="stretch")
+            st.dataframe(round_result_table(
+                adviser_cashflow_asset_movement_tax_df,
+                adviser_cashflow_asset_movement_tax_df.columns.drop("Year"),
+            ), width="stretch")
 
         elif adviser_result_section == "Debug Tables":
             st.subheader(t("Debug Tables", "调试表"))
@@ -4968,11 +5829,12 @@ if active_result_bundle is not None and workspace_mode == "View Results":
             render_pdf_export_controls(
                 selected_result=pdf_selected_result,
                 comparison_results=pdf_comparison_results,
-                selected_scenario=selected_scenario,
+                selected_scenario=scenario_title if selected_result["inputs"].get("report_title") else selected_scenario,
                 value_mode=value_mode,
                 input_warnings=(input_warnings_by_scenario or {}).get(selected_scenario, []),
                 output_warnings=(output_warnings_by_scenario or {}).get(selected_scenario, []),
                 widget_scope=f"{active_name_display}_{selected_scenario}_{value_mode}_adviser",
+                results_stale=results_stale,
             )
 
             st.divider()
@@ -4998,7 +5860,14 @@ if active_result_bundle is not None and workspace_mode == "View Results":
                     "adviser_debug_table": debug_df,
                     "pension_tax_free_summary": pension_tax_free_summary_df,
                     "cgt_validation_detail": cgt_validation_df,
+                    "large_expenses": pd.DataFrame(
+                        selected_result["inputs"].get("large_expenses", []),
+                        columns=["financial_year", "amount", "note"],
+                    ),
                 }
+                if client_base is not None:
+                    export_tables["client_base_projection"] = client_base["det_df"]
+                    export_tables["client_base_percentiles"] = client_base["percentile_df"]
                 if selected_result["inputs"].get("module_property_enabled", False) or selected_result["inputs"].get("module_trust_enabled", False):
                     export_tables["property_trust_tax"] = build_residential_trust_tax_detail_df(display_det_df)
                 excel_file = dataframe_to_excel_bytes(export_tables)
@@ -5013,40 +5882,175 @@ if active_result_bundle is not None and workspace_mode == "View Results":
     else:
         render_warning_sections(input_warnings_by_scenario, output_warnings_by_scenario, view_mode)
 
-        render_deterministic_what_if(
+        pdf_what_if = render_deterministic_what_if(
             selected_result,
             display_det_df,
             value_mode,
             f"{active_name_display}_{selected_scenario}_client",
+            client_base=client_base,
         )
 
         percentile_fig = create_percentile_paths_chart(display_percentile_df, selected_result["inputs"], t(f"Monte Carlo Percentile Paths - {selected_scenario}", f"蒙特卡洛百分位路径 - {selected_scenario}"))
         percentile_fig.update_layout(xaxis_title=t("Financial Year", "财政年度"), yaxis_title=t("Total Wealth", "总财富"))
-        st.plotly_chart(percentile_fig, width="stretch", key=chart_key("percentile", selected_scenario, view_mode, "client"))
+        plot_result_chart(percentile_fig, client_base=client_base, comparison_metric="percentile", years=displayed_years,
+                          width="stretch", key=chart_key("percentile", selected_scenario, view_mode, "client"))
 
+        with st.expander(t("Explain the Monte Carlo range", "解读蒙特卡洛范围")):
+            result_value_caption(value_mode)
+            st.write(t(
+                "P10, P50 and P90 are the 10th, 50th (median) and 90th percentiles of simulated wealth for each year. The shaded band spans the middle 80% of simulated outcomes for that year under the selected assumptions.",
+                "P10、P50 和 P90 分别是各财年模拟财富的第 10、50（中位数）和 90 百分位。阴影表示在所选假设下，当年模拟结果中间 80% 的范围。",
+            ))
+            target_year, retirement, end = percentile_explanation_points(
+                display_percentile_df, selected_result["inputs"],
+            )
+            points = []
+            if retirement is not None:
+                points.append((t("Household retirement spending starts", "家庭退休支出开始"), retirement))
+            else:
+                st.caption(t(
+                    f"The household retirement trigger (FY{target_year}) falls outside the years shown.",
+                    f"家庭退休触发年份（FY{target_year}）在图表所示范围之外。",
+                ))
+            points.append((t("Projection end", "预测期末"), end))
+            for label, point in points:
+                amounts = " · ".join(f"{key.upper()} {result_aud(point[key], 2)}" for key in ("p10", "p50", "p90"))
+                st.markdown(f"**{label} · FY{int(point['financial_year_end'])}** · " + amounts.replace("$", r"\$"))
+
+        cashflow_inputs = {**selected_result["inputs"], "ui_language": st.session_state.ui_language}
+        cashflow_breakdown = build_cashflow_breakdown(display_det_df, cashflow_inputs)
         income_cashflow_fig = create_income_spending_cashflow_chart(
             display_det_df,
-            selected_result["inputs"],
+            cashflow_inputs,
             t(
                 f"Income, Spending & Net Cash Flow - {selected_scenario}",
                 f"收入、支出与净现金流 - {selected_scenario}",
             ),
+            breakdown=cashflow_breakdown,
         )
-        st.plotly_chart(
+        plot_result_chart(
             income_cashflow_fig,
+            client_base=client_base, comparison_metric="cashflow", years=displayed_years,
             width="stretch",
             key=chart_key("income_spending_cashflow", selected_scenario, view_mode, "client"),
         )
 
+        with st.expander(t("Check cash-flow detail by year", "按财年核对现金流明细")):
+            year = st.selectbox(
+                t("Financial year ending", "财年结束年份"),
+                display_det_df["financial_year_end"].tolist(),
+                format_func=lambda value: f"FY{value}",
+            )
+            idx = display_det_df.index[display_det_df["financial_year_end"] == year][0]
+            table_groups = []
+            subtotal = t("Subtotal", "小计")
+
+            def cashflow_row(label, amount, row_class):
+                return (
+                    f'<tr class="{row_class}"><th scope="row">{escape(label)}</th>'
+                    f'<td class="cashflow-amount">{escape(result_aud(amount, 2))}</td></tr>'
+                )
+
+            def cashflow_group(label, rows):
+                return (
+                    '<tbody>'
+                    f'<tr class="cashflow-section"><th scope="rowgroup" colspan="2">{escape(label)}</th></tr>'
+                    + "".join(rows) + '</tbody>'
+                )
+
+            group_labels = {
+                "employment": t("Employment income", "工作收入"),
+                "investment": t("Investment cash flow & withdrawals", "投资现金流与提款"),
+                "spending": t("Spending and scheduled debt payments", "支出及计划还款"),
+                "tax": t("Household cash taxes", "家庭现金税款"),
+                "allocation": t("Allocations and extra repayments", "资金配置及额外还本"),
+            }
+            totals = {}
+            for group, lines in cashflow_breakdown.items():
+                totals[group] = sum(amounts.loc[idx] for _, amounts in lines)
+                if group == "allocation":
+                    before_allocation = sum(totals[g] for g in group_labels if g != "allocation")
+                    table_groups.append('<tbody>' + cashflow_row(
+                        t("Net cash flow before allocation", "配置前净现金流"), before_allocation, "cashflow-net",
+                    ) + '</tbody>')
+                group_rows = [
+                    cashflow_row(label, amounts.loc[idx], "cashflow-line")
+                    for label, amounts in lines if abs(amounts.loc[idx]) >= 0.005
+                ]
+                group_rows.append(cashflow_row(subtotal, totals[group], "cashflow-subtotal"))
+                table_groups.append(cashflow_group(group_labels[group], group_rows))
+
+            shortfall = display_det_df.at[idx, "unmet_shortfall"]
+            table_groups.append('<tbody>' + cashflow_row(
+                t("Balance after allocations", "配置后余额"), sum(totals.values()), "cashflow-net cashflow-ending",
+            ) + cashflow_row(
+                t("Unfunded shortfall (model)", "未获资金覆盖的缺口（模型）"),
+                shortfall, "cashflow-shortfall" if shortfall >= 0.005 else "",
+            ) + '</tbody>')
+            account_items = (
+                ("non_super_income_earnings", t("Non-Super income credited to account", "计入非 Super 账户的投资收益"), 1),
+                ("non_super_tax_paid", t("Tax deducted in Non-Super account", "非 Super 账户内扣税"), -1),
+                ("total_super_withdrawal_cgt_tax", t("Super withdrawal CGT deducted in Super", "Super 账户内扣除的提款资本利得税"), -1),
+            )
+            account_rows = [
+                cashflow_row(label, sign * display_det_df.at[idx, field], "cashflow-line")
+                for field, label, sign in account_items if abs(display_det_df.at[idx, field]) >= 0.005
+            ]
+            if account_rows:
+                table_groups.append(cashflow_group(
+                    t("Account activity (excluded)", "账户内变动（不计入现金流）"), account_rows,
+                ))
+            st.markdown(t("**How to read this year**", "**如何看这一年**"))
+            result_value_caption(value_mode)
+            inflow = result_aud(totals["employment"] + totals["investment"], 2)
+            spending = result_aud(-totals["spending"], 2)
+            taxes = result_aud(totals["tax"], 2)
+            net = result_aud(before_allocation, 2)
+            st.markdown(t(
+                f"FY{year} cash inflows (including withdrawals) total {inflow}. Spending and scheduled debt payments total {spending}. The net tax effect is {taxes}, leaving {net} before allocation.",
+                f"FY{year} 的现金流入（含提款）合计 {inflow}，支出及计划还款合计 {spending}，税款对现金流的净影响为 {taxes}，配置前净现金流为 {net}。",
+            ).replace("$", r"\$"))
+            if shortfall >= 0.005:
+                amount = result_aud(shortfall, 2)
+                if st.session_state.round_result_amounts and result_amount(shortfall) == 0:
+                    amount = t("less than $5,000", "不到 5,000 澳元")
+                st.markdown(t(f"The model shows {amount} of cash needs still unfunded after available withdrawals.",
+                              f"计入可用提款后，模型仍显示有 {amount} 的资金需求未获覆盖。").replace("$", r"\$"))
+            year_position = display_det_df.index.get_loc(idx)
+            if year_position > 0:
+                previous = display_det_df.index[year_position - 1]
+                drivers = cashflow_change_drivers(cashflow_breakdown, idx, previous)
+                if drivers:
+                    prior_year = display_det_df.at[previous, "financial_year_end"]
+                    st.caption(t(f"Largest changes versus FY{prior_year} (effect on net cash flow)",
+                                 f"相比 FY{prior_year} 变化最大的项目（对净现金流的影响）"))
+                    st.text("\n".join(f"{label} · {'+' if result_amount(change, 2) > 0 else ''}{result_aud(change, 2)}"
+                                      for label, change in drivers[:2]))
+            st.markdown(
+                '<table class="cashflow-detail"><thead><tr>'
+                f'<th scope="col">{t("Item", "项目")}</th>'
+                f'<th scope="col" class="cashflow-amount">{t("Amount (AUD)", "金额（澳元）")}</th>'
+                '</tr></thead>' + "".join(table_groups) + '</table>',
+                unsafe_allow_html=True,
+            )
+            for expense in selected_result["inputs"].get("large_expenses", []):
+                if expense["financial_year"] == year and expense["note"]:
+                    st.text(t("One-off expense: ", "一次性支出备注：") + expense["note"])
+            st.caption(t(
+                "The table uses the selected value display. Withdrawals include transfers from existing assets. Earnings and taxes booked inside investment accounts do not enter this household cash-flow view. Rental interest is already in net rental cash flow.",
+                "表格沿用当前的现值或终值设置。提款包含从已有资产转出的资金。投资账户内记账的收益和税款不计入家庭现金流。出租物业利息已计入租赁净现金流。",
+            ))
+
         with st.expander(t("Export PDF Report", "导出 PDF 报告"), expanded=False):
             render_pdf_export_controls(
-                selected_result=pdf_selected_result,
+                selected_result={**pdf_selected_result, "what_if": pdf_what_if},
                 comparison_results=pdf_comparison_results,
-                selected_scenario=selected_scenario,
+                selected_scenario=scenario_title if selected_result["inputs"].get("report_title") else selected_scenario,
                 value_mode=value_mode,
                 input_warnings=(input_warnings_by_scenario or {}).get(selected_scenario, []),
                 output_warnings=(output_warnings_by_scenario or {}).get(selected_scenario, []),
                 widget_scope=f"{active_name_display}_{selected_scenario}_{value_mode}_client",
+                results_stale=results_stale,
             )
 
 elif active_result_bundle is not None and workspace_mode != "View Results":
@@ -5056,3 +6060,5 @@ elif active_result_bundle is not None and workspace_mode != "View Results":
     ))
 else:
     st.info(t("Adjust the inputs above, then click Run Simulation in the sidebar. Saved snapshots can also be reopened from the sidebar.", "请先在上方区域调整输入，再点击侧边栏中的“运行模拟”。已保存快照也可以在侧边栏重新打开。"))
+
+render_prepared_pdf_reports()

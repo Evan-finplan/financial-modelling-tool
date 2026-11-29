@@ -1,4 +1,5 @@
 import copy
+import math
 
 import numpy as np
 import pandas as pd
@@ -27,6 +28,11 @@ from policy import (
     get_policy_snapshot,
     get_super_guarantee_maximum_earnings_base,
 )
+
+MIN_MODEL_AGE = 18
+MAX_MODEL_AGE = 100
+# Bound the number of annual rows built for each simulation in the interactive model.
+MAX_PROJECTION_YEARS = 120
 
 
 # ============================================================
@@ -107,6 +113,35 @@ def get_financial_year_end(start_financial_year, year_index):
     return parse_financial_year_label(start_financial_year) + int(year_index)
 
 
+def normalise_large_expenses(records):
+    expenses = []
+    amounts_by_year = {}
+    last_row_by_year = {}
+    for row, record in enumerate(records, start=1):
+        raw_year, raw_amount, raw_note = (record.get(key, "") for key in ("financial_year", "amount", "note"))
+        blank = [pd.isna(value) or str(value).strip() == "" for value in (raw_year, raw_amount, raw_note)]
+        if all(blank):
+            continue
+        try:
+            year_label = str(raw_year).strip().upper().removeprefix("FY").removesuffix("FY")
+            year, amount = float(year_label), float(raw_amount)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(row) from None
+        if (isinstance(raw_amount, (bool, np.bool_)) or not year.is_integer()
+                or not 2000 <= year <= 9999 or not np.isfinite(amount) or amount <= 0
+                or round(amount, 2) != amount):
+            raise ValueError(row)
+        amounts_by_year.setdefault(year, []).append(amount)
+        last_row_by_year[year] = row
+        expenses.append({"financial_year": int(year), "amount": amount, "note": "" if blank[2] else str(raw_note).strip()})
+    for year, amounts in amounts_by_year.items():
+        try:
+            math.fsum(amounts)
+        except OverflowError:
+            raise ValueError(last_row_by_year[year]) from None
+    return expenses
+
+
 def get_tax_schedule_key_for_financial_year(financial_year_end):
     fy_end = int(financial_year_end)
 
@@ -178,7 +213,8 @@ def normalise_contribution_events(contribution_events, household_mode="Two Peopl
             df[col] = None
 
     df = df[expected_cols].copy()
-    df["financial_year"] = df["financial_year"].astype(str).str.upper().str.replace(" ", "", regex=False)
+    years = df["financial_year"].astype(str).str.upper().str.replace(" ", "", regex=False)
+    df["financial_year"] = years.str.replace(r"^([0-9]+)(?:FY|\.0+)$", r"\1", regex=True)
     df["person"] = df["person"].astype(str)
     df["contribution_type"] = df["contribution_type"].astype(str)
     df["amount"] = pd.to_numeric(df["amount"], errors="coerce").fillna(0.0)
@@ -269,10 +305,18 @@ def should_use_retirement_spending(
 # ============================================================
 
 def build_projection_context(inputs):
+    projection_years = inputs["projection_years"]
+    if not 1 <= projection_years <= MAX_PROJECTION_YEARS or projection_years % 1:
+        raise ValueError(f"Projection years must be a whole number from 1 to {MAX_PROJECTION_YEARS}.")
     year_rows = []
     one_person_mode = is_one_person_mode(inputs)
+    large_expenses = {}
+    for event in normalise_large_expenses(inputs.get("large_expenses", [])):
+        year = event["financial_year"]
+        large_expenses.setdefault(year, []).append(event["amount"])
+    expense_totals = {year: math.fsum(amounts) for year, amounts in large_expenses.items()}
 
-    for year_index in range(int(inputs["projection_years"])):
+    for year_index in range(int(projection_years)):
         financial_year_end = get_financial_year_end(inputs["start_financial_year"], year_index)
         financial_year_label = format_financial_year_label(financial_year_end)
         tax_schedule_key = get_tax_schedule_key_for_financial_year(financial_year_end)
@@ -341,6 +385,7 @@ def build_projection_context(inputs):
                 "person2_income_indexed": person2_income_indexed,
                 "use_retirement_spending": use_retirement_spending,
                 "indexed_retirement_spending": indexed_retirement_spending,
+                "one_off_spending": expense_totals.get(financial_year_end, 0.0),
             }
         )
 
@@ -977,7 +1022,17 @@ def calculate_super_withdrawal_cgt(
 
 def validate_inputs(inputs):
     inputs = normalise_household_inputs(inputs)
-    errors = []
+    try:
+        normalise_large_expenses(inputs.get("large_expenses", []))
+    except ValueError as exc:
+        return [f"Large expenses, row {exc}: Enter a valid financial year and a positive amount to at most two decimal places."]
+    errors = [
+        f"{field} must be finite."
+        for field, value in inputs.items()
+        if isinstance(value, (float, np.floating)) and not np.isfinite(value)
+    ]
+    if errors:
+        return errors
 
     numeric_non_negative_fields = [
         "person1_current_age",
@@ -1013,6 +1068,8 @@ def validate_inputs(inputs):
 
     if inputs["projection_years"] <= 0:
         errors.append("projection_years must be greater than 0.")
+    elif inputs["projection_years"] > MAX_PROJECTION_YEARS or inputs["projection_years"] % 1:
+        errors.append(f"projection_years must be a whole number from 1 to {MAX_PROJECTION_YEARS}.")
 
     if inputs["number_of_simulations"] <= 0:
         errors.append("number_of_simulations must be greater than 0.")
@@ -1021,16 +1078,15 @@ def validate_inputs(inputs):
     if inputs.get("household_mode") != "One Person":
         active_people.append("person2")
     for person in active_people:
-        current_age = int(inputs[f"{person}_current_age"])
-        retirement_age = int(inputs[f"{person}_retirement_age"])
-        if not 18 <= current_age <= 100:
-            errors.append(f"{person}_current_age must be between 18 and 100.")
-        if not 18 <= retirement_age <= 100:
-            errors.append(f"{person}_retirement_age must be between 18 and 100.")
-        if inputs.get("module_pension_enabled", True):
-            pension_start_age = int(inputs[f"{person}_pension_start_age"])
-            if not 18 <= pension_start_age <= 100:
-                errors.append(f"{person}_pension_start_age must be between 18 and 100.")
+        for age_field in ("current_age", "retirement_age", "pension_start_age"):
+            if age_field == "pension_start_age" and not inputs.get("module_pension_enabled", True):
+                continue
+            key = f"{person}_{age_field}"
+            age = inputs[key]
+            if not MIN_MODEL_AGE <= age <= MAX_MODEL_AGE:
+                errors.append(f"{key} must be between {MIN_MODEL_AGE} and {MAX_MODEL_AGE}.")
+            elif age % 1:
+                errors.append(f"{key} must be a whole number.")
 
         active_super_accounts = []
         if inputs.get("module_super_enabled", True):
@@ -1251,6 +1307,8 @@ def validate_inputs(inputs):
 
         if (events_df["amount"] < 0).any():
             errors.append("Contribution event amounts cannot be negative.")
+        if not np.isfinite(events_df["amount"]).all():
+            errors.append("Contribution event amounts must be finite.")
 
     return errors
 
@@ -1264,6 +1322,11 @@ def generate_input_warnings(inputs):
 
     start_fy = parse_financial_year_label(inputs["start_financial_year"])
     projection_end_fy = start_fy + int(inputs["projection_years"]) - 1
+    excluded_years = sorted({event["financial_year"] for event in normalise_large_expenses(inputs.get("large_expenses", []))
+                             if not start_fy <= event["financial_year"] <= projection_end_fy})
+    if excluded_years:
+        years = ", ".join(f"FY{year}" for year in excluded_years)
+        warnings.append(f"Large expenses in {years} are outside the projection and do not enter cash flow.")
     if inputs.get("residential_property_enabled", False):
         if (
             projection_end_fy >= NEGATIVE_GEARING_RESTRICTION_START_FY
@@ -2292,6 +2355,9 @@ def run_one_year(
     year_index = year_context["year_index"]
     financial_year_end = year_context["financial_year_end"]
     tax_schedule_key = year_context["tax_schedule_key"]
+    one_off_spending = year_context.get("one_off_spending", 0.0)
+    recurring_spending = current_spending
+    current_spending += one_off_spending
 
     person1_age = year_context["person1_age"]
     person2_age = year_context["person2_age"]
@@ -3173,6 +3239,8 @@ def run_one_year(
         "person2_trust_tax_after_credit": person2_budget_tax["trust_tax_after_credit"],
         "total_budget_personal_tax_adjustment": total_budget_personal_tax_adjustment,
         "spending": current_spending,
+        "recurring_spending": recurring_spending,
+        "one_off_spending": one_off_spending,
         "person1_sg_contribution": person1_sg_contribution,
         "person2_sg_contribution": person2_sg_contribution,
         "person1_sg_earnings_base": person1_sg_result["sg_earnings_base"],
