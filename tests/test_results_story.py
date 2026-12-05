@@ -6,6 +6,8 @@ from results_story import (
     build_deterministic_what_if_frame,
     build_deterministic_what_if_inputs,
     cashflow_change_drivers,
+    first_unfunded_year,
+    latest_shared_wealth,
     percentile_explanation_points,
     results_match_run,
     summarise_deterministic_what_if,
@@ -58,6 +60,20 @@ class ResultsStoryTests(unittest.TestCase):
             cashflow_change_drivers(breakdown, 1, 0),
             [("Wages", -100), ("Drawdown", 40), ("Spending", -10)],
         )
+
+    def test_first_unfunded_year_ignores_residuals_below_display_precision(self):
+        projection = pd.DataFrame({
+            "financial_year_end": [2027, 2028, 2029, 2030],
+            "unmet_shortfall": [0.0, 0.004, 0.005, 50_000.0],
+        })
+        self.assertIsNone(first_unfunded_year(projection.iloc[:2]))
+        self.assertEqual(first_unfunded_year(projection), 2029)
+
+    def test_latest_shared_wealth_uses_the_same_year_for_both_paths(self):
+        selected = pd.DataFrame({"financial_year_end": [2028, 2029, 2030], "total_wealth": [100, 110, 130]})
+        baseline = pd.DataFrame({"financial_year_end": [2027, 2028, 2029], "total_wealth": [90, 95, 105]})
+        self.assertEqual(latest_shared_wealth(selected, baseline), (2029, 110, 105))
+        self.assertIsNone(latest_shared_wealth(selected.iloc[[-1]], baseline))
 
     def setUp(self):
         self.inputs = {

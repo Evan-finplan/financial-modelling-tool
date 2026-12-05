@@ -61,6 +61,18 @@ class PdfReportTests(unittest.TestCase):
         self.assertIn("Alex pension starts", events)
         self.assertIn("First deterministic shortfall", events)
 
+    def test_cover_compares_only_results_with_the_same_years(self):
+        alternate = self.det_df.assign(total_wealth=self.det_df["total_wealth"] - 50_000)
+        different_years = alternate.iloc[1:].assign(total_wealth=0)
+        result = pdf_report.client_cover_readings(
+            self.result, {"Base Case": self.result, "Alternate": {"det_df": alternate},
+                          "Different years": {"det_df": different_years}}, "Base Case", False,
+        )
+        self.assertIn("FY2030", result[0][1])
+        self.assertIn("$5,000", result[0][1])
+        self.assertIn("Alternate", result[2][1])
+        self.assertIn("$50,000 less", result[2][1])
+
     def test_pdf_report_builds_with_every_selectable_chart(self):
         pdf_bytes = build_pdf_report_bytes(
             selected_result=self.result,
@@ -156,6 +168,45 @@ class PdfReportTests(unittest.TestCase):
             explanation = pdf_report._chart_explanation("wealth_projection", result, cn)
             for expected in ("FY2030", "$920,000", "$900,000", "$20,000"):
                 self.assertIn(expected, explanation)
+
+    def test_written_readings_use_nominal_gap_date_and_shared_financial_year(self):
+        det_df = self.det_df.assign(
+            one_off_spending=[0, 100_000.25, 0, 0],
+            unmet_shortfall=[0, 0.004, 0, 5_000],
+        )
+        result = {
+            **self.result,
+            "det_df": det_df,
+            "nominal_det_df": det_df.assign(unmet_shortfall=[0, 0.005, 0, 5_000]),
+            "client_base": {"det_df": self.det_df.iloc[:3].assign(total_wealth=[1_000_000, 1_060_000, 1_000_000])},
+        }
+        for language, gap_amount, driver in (
+            ("English", "less than $0.01", "Large one-off expenses"),
+            ("中文", "不到 0.01 澳元", "一次性大额支出"),
+        ):
+            with self.subTest(language=language), patch("pdf_report._pdf_text", wraps=pdf_report._pdf_text) as rendered:
+                build_pdf_report_bytes(
+                    selected_result=result, comparison_results={"Named": result},
+                    selected_scenario="Named", selected_chart_keys=[],
+                    value_mode="Present Value", report_language=language,
+                )
+                paragraphs = [call.args[0] for call in rendered.call_args_list if isinstance(call.args[0], str)]
+                self.assertTrue(any("FY2028" in line and gap_amount in line for line in paragraphs))
+                self.assertTrue(any("FY2027" in line and "FY2028" in line and driver in line and
+                                    "-$100,000.25" in line for line in paragraphs))
+                self.assertTrue(any("FY2029" in line and "$990,000.00" in line and
+                                    "$1,000,000.00" in line and "-$10,000.00" in line for line in paragraphs))
+        milestones = build_key_milestones(det_df, self.inputs, nominal_det_df=result["nominal_det_df"])
+        self.assertEqual(next(item["year"] for item in milestones if item["event"] == "First deterministic shortfall"), 2028)
+
+    def test_written_readings_handle_one_year_and_nonoverlapping_baseline(self):
+        result = {**self.result, "det_df": self.det_df.iloc[:1], "client_base": {"det_df": self.det_df.iloc[1:]}}
+        readings = dict(pdf_report._client_result_readings(result, False))
+        self.assertIn("FY2027 to FY2027", readings["First funding shortfall"])
+        self.assertIn("no prior year", readings["Why cash flow changed"])
+        self.assertIn("no financial years in common", readings["Compared with the client base scenario"])
+        result.pop("client_base")
+        self.assertNotIn("Compared with the client base scenario", dict(pdf_report._client_result_readings(result, False)))
 
     def test_technical_appendix_report_includes_strategy_support_sections(self):
         strategy_result = {

@@ -151,6 +151,7 @@ class ChartTests(unittest.TestCase):
             "main_residence_extra_principal_repayment": [9.0, 0.0],
             "total_minimum_pension_drawdown": [10.0, 20.0],
             "spending": [70.0, 90.0],
+            "unmet_shortfall": [0.0, 8.0],
             "total_personal_tax": [20.0, 15.0],
             "total_cash_contributions": [30.0, 25.0],
             "surplus_cash_to_non_super": [10.0, 5.0],
@@ -173,6 +174,10 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(list(fig.data[2].y), [-78.0, -93.0])
         self.assertEqual(list(fig.data[3].y), [-20.0, -15.0])
         self.assertEqual(list(fig.data[4].y), [12.0, -8.0])
+        self.assertIn("Needed from assets or other funding: $0", fig.data[0].text[0])
+        self.assertIn("Needed from assets or other funding: $28", fig.data[0].text[1])
+        self.assertNotIn("Bills still unpaid", fig.data[0].text[0])
+        self.assertIn("Bills still unpaid: $8", fig.data[0].text[1])
         self.assertEqual(fig.layout.barmode, "relative")
         self.assertEqual(fig.layout.legend.x, 0.5)
         self.assertEqual(fig.layout.legend.xanchor, "center")

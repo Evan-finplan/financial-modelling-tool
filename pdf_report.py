@@ -28,9 +28,9 @@ from reportlab.platypus import (
 )
 
 from debt_analysis import build_debt_strategy_comparison_df
-from charts import CLIENT_BASE_LINE_COLOUR, build_cashflow_breakdown, client_base_metric
+from charts import CLIENT_BASE_LINE_COLOUR, build_cashflow_breakdown, cashflow_asset_funding_need, client_base_metric
 from module_config import active_module_names
-from results_story import cashflow_change_drivers, percentile_explanation_points
+from results_story import cashflow_year_change, first_unfunded_year, latest_shared_wealth, percentile_explanation_points
 from strategy_analysis import build_assumption_change_df, build_strategy_comparison_df
 
 
@@ -247,7 +247,7 @@ def _row_for_year(det_df, year):
     return det_df.loc[index]
 
 
-def build_key_milestones(det_df, inputs, is_chinese=False):
+def build_key_milestones(det_df, inputs, is_chinese=False, *, nominal_det_df=None):
     if det_df is None or det_df.empty:
         return []
 
@@ -308,17 +308,15 @@ def build_key_milestones(det_df, inputs, is_chinese=False):
                 "预测期内预计总财富的最低点",
             )
 
-    if "unmet_shortfall" in det_df.columns:
-        shortfall_rows = det_df.loc[det_df["unmet_shortfall"].astype(float) > 0.01]
-        if not shortfall_rows.empty:
-            first_shortfall_year = int(shortfall_rows.iloc[0]["financial_year_end"])
-            add(
-                "First deterministic shortfall",
-                "首次确定性资金缺口",
-                first_shortfall_year,
-                "Modelled spending could not be fully funded",
-                "模型显示支出未能得到全额资金支持",
-            )
+    first_shortfall_year = first_unfunded_year(det_df if nominal_det_df is None else nominal_det_df)
+    if first_shortfall_year is not None:
+        add(
+            "First deterministic shortfall",
+            "首次确定性资金缺口",
+            first_shortfall_year,
+            "Modelled spending could not be fully funded",
+            "模型显示支出未能得到全额资金支持",
+        )
 
     add("Projection ends", "预测结束", end_year, "End of the selected modelling horizon", "所选预测期间终点")
 
@@ -528,6 +526,75 @@ def _cashflow_report_data(det_df, inputs, is_chinese):
     return detail, totals
 
 
+def _explanation_amount(value, cn, *, signed=False):
+    if 0 < abs(value) < 0.005:
+        return _text(cn, "less than $0.01", "不到 0.01 澳元") if not signed else _text(
+            cn, "rounds to $0.00", "取整后为 $0.00",
+        )
+    sign = "-" if value < 0 else "+" if signed and value > 0 else ""
+    return f"{sign}${abs(value):,.2f}"
+
+
+def _client_result_readings(result, cn):
+    det_df = result["det_df"]
+    if det_df.empty:
+        return []
+    years = det_df["financial_year_end"]
+    first_gap = first_unfunded_year(result.get("nominal_det_df", det_df))
+    if first_gap is None:
+        funding = _text(cn,
+            f"No unfunded shortfall is shown from FY{int(years.iloc[0])} to FY{int(years.iloc[-1])} in the deterministic projection.",
+            f"确定性预测在 FY{int(years.iloc[0])} 至 FY{int(years.iloc[-1])} 期间未显示资金缺口。")
+    else:
+        gap_amount = _explanation_amount(det_df.loc[years.eq(first_gap), "unmet_shortfall"].iloc[0], cn)
+        funding = _text(cn,
+            f"FY{first_gap} is the first funding shortfall. {gap_amount} remains unfunded after available withdrawals in the deterministic projection.",
+            f"首个资金缺口出现在 FY{first_gap}。确定性预测计入可用提款后，仍有 {gap_amount} 未获资金覆盖。")
+    readings = [(_text(cn, "First funding shortfall", "首个资金缺口"), funding)]
+
+    if len(years) > 1:
+        retirement_year, _, _ = percentile_explanation_points(det_df, result["inputs"])
+        later_years = years.iloc[1:]
+        year = next(
+            (candidate for candidate in (first_gap, retirement_year) if later_years.eq(candidate).any()),
+            int(years.iloc[-1]),
+        )
+        idx = years.index[years.eq(year)][0]
+        prior_idx = years.index[years.index.get_loc(idx) - 1]
+        prior = int(years.loc[prior_idx])
+        breakdown = build_cashflow_breakdown(
+            det_df, {**result["inputs"], "ui_language": "中文" if cn else "English"},
+        )
+        change, drivers = cashflow_year_change(breakdown, idx, prior_idx)
+        amount = _explanation_amount(change, cn, signed=True)
+        movement = _text(cn,
+            f"FY{prior} to FY{year}: Change in net cash flow before allocation: {amount}.",
+            f"FY{prior} 至 FY{year}，配置前净现金流变动为 {amount}。")
+        if drivers:
+            changes = " / ".join(f"{label} ({_explanation_amount(delta, cn, signed=True)})" for label, delta in drivers)
+            movement += _text(cn, f" Largest contributors: {changes}.", f" 影响最大的项目为 {changes}。")
+    else:
+        movement = _text(cn, "The projection contains one financial year, so there is no prior year to compare.",
+                         "预测只包含一个财年，没有可供比较的上一年。")
+    readings.append((_text(cn, "Why cash flow changed", "现金流变动原因"), movement))
+
+    if result.get("client_base") is not None:
+        shared = latest_shared_wealth(det_df, result["client_base"]["det_df"])
+        if shared is None:
+            comparison = _text(cn, "The scenarios have no financial years in common.",
+                               "两个情景没有共同的财年。")
+        else:
+            year, named, baseline = shared
+            named_amount = _explanation_amount(named, cn)
+            base_amount = _explanation_amount(baseline, cn)
+            delta = _explanation_amount(named - baseline, cn, signed=True)
+            comparison = _text(cn,
+                f"At the end of FY{year}, the last shared financial year, wealth is {named_amount} in this scenario and {base_amount} in the client base scenario. Difference (this scenario minus client base): {delta}. These are the run results before any chart sensitivity adjustments.",
+                f"FY{year} 是最后一个共同财年。本情景期末财富为 {named_amount}，客户基础情景为 {base_amount}，差额（本情景减客户基础情景）为 {delta}。金额取自已运行的情景结果，未计入图表中的临时调整。")
+        readings.append((_text(cn, "Compared with the client base scenario", "与客户基础情景比较"), comparison))
+    return readings
+
+
 def _chart_explanation(chart_key, result, cn):
     det_df = result["det_df"]
     inputs = result["inputs"]
@@ -572,7 +639,7 @@ def _chart_explanation(chart_key, result, cn):
             f"FY{year} 计入资产提款、支出及家庭现金税款后，配置前净现金流为 {amount(net)}。")
         position = years.index.get_loc(idx)
         if position > 0:
-            drivers = cashflow_change_drivers(detail, idx, years.index[position - 1])
+            _, drivers = cashflow_year_change(detail, idx, years.index[position - 1])
             if drivers:
                 label, change = drivers[0]
                 sentence += _text(cn, f" Largest change versus the prior year: {label} ({amount(change)} effect on net cash flow).",
@@ -713,6 +780,62 @@ def build_bilingual_report_snapshot(**report_options):
     }
 
 
+def client_cover_readings(result, comparisons, selected, cn):
+    det = result["det_df"]
+    if det.empty:
+        return []
+    years = det["financial_year_end"]
+    first_gap = first_unfunded_year(result.get("nominal_det_df", det))
+    if first_gap is None:
+        funding = _text(cn, "The fixed-return projection covers all planned bills.", "按固定回报预测，所有预计开支都能付清。")
+    else:
+        gap = "A$" + format(det.loc[years.eq(first_gap), "unmet_shortfall"].iloc[0], ",.0f")
+        funding = _text(cn, f"FY{first_gap} is the first year with bills still unpaid ({gap}).",
+                        f"FY{first_gap} 首次出现付不起的开支，金额为 {gap}。")
+    if result.get("success_rate") is not None:
+        rate = _percentage(result["success_rate"])
+        funding += _text(cn, f" In market simulations, {rate} of runs cover every planned bill.",
+                         f"考虑市场波动后，{rate} 的模拟路径能全程付清开支。")
+    breakdown = build_cashflow_breakdown(det, result["inputs"])
+    needs = cashflow_asset_funding_need(det, breakdown)
+    positive = needs[needs >= 0.005]
+    if positive.empty:
+        timing = _text(cn, "Projected income covers spending and tax in every year before withdrawals or property sales.",
+                       "预测期内，每年的收入都能覆盖开支和税款。")
+    else:
+        first_need, largest_need = int(years.loc[positive.index[0]]), int(years.loc[positive.idxmax()])
+        peak = "A$" + format(positive.max(), ",.0f")
+        timing = _text(cn, f"From FY{first_need}, the plan needs assets or other funding to help pay bills. The largest annual need is {peak} in FY{largest_need}.",
+                       f"从 FY{first_need} 起，至少有一年需要动用资产或另筹资金来付账。FY{largest_need} 的需求最高，为 {peak}。")
+    baseline = float(det["total_wealth"].iloc[-1])
+    current_key = result.get("comparison_key", selected)
+    candidates = [(name, item["det_df"]) for name, item in comparisons.items()
+                  if name != current_key and item["det_df"] is not det]
+    if (client_base := result.get("client_base")) is not None:
+        candidates.append((_text(cn, "Client base scenario", "客户基础情景"), client_base["det_df"]))
+    if (what_if := result.get("what_if")) and what_if.get("changes"):
+        candidates.append((_text(cn, "Chart sensitivity test", "图表敏感度试算"), what_if["det_df"]))
+    differences = [(name, float(frame["total_wealth"].iloc[-1]) - baseline)
+                   for name, frame in candidates if frame["financial_year_end"].tolist() == years.tolist()]
+    if differences:
+        title, delta = max(differences, key=lambda item: abs(item[1]))
+        amount = "A$" + format(abs(delta), ",.0f")
+        label = _scenario_label(title, cn)
+        adjustment = _text(cn, f"{label} leaves {amount} {'less' if delta < 0 else 'more'} at the end of the projection.",
+                           f"「{label}」的预测期末财富{'少' if delta < 0 else '多'} {amount}。")
+        if abs(delta) < 0.005:
+            adjustment = _text(cn, "The tested alternatives have the same projected ending wealth.",
+                               "已试算的方案预计期末财富相同。")
+    else:
+        adjustment = _text(cn, "This report contains one plan for this projection period.",
+                           "同一预测期内，本报告目前只有一个方案。")
+    return [
+        (_text(cn, "Can the plan cover its bills?", "预计开支能付清吗？"), funding),
+        (_text(cn, "Which years need attention?", "哪几年值得留意？"), timing),
+        (_text(cn, "Largest tested impact on ending wealth", "已试算方案中对期末财富影响最大的一项"), adjustment),
+    ]
+
+
 def build_pdf_report_bytes(
     selected_result,
     comparison_results,
@@ -758,7 +881,8 @@ def build_pdf_report_bytes(
 
     generated_at = generated_at or datetime.now()
     prepared_for = _household_display_name(inputs, is_chinese)
-    story.append(Spacer(1, 20 * mm))
+    is_client = report_detail == "Client Summary"
+    story.append(Spacer(1, (7 if is_client else 20) * mm))
     story.append(Paragraph(
         _text(is_chinese, "FINANCIAL MODELLING REPORT", "财务模型报告"),
         styles["cover_kicker"],
@@ -794,7 +918,12 @@ def build_pdf_report_bytes(
         ("RIGHTPADDING", (0, 0), (-1, -1), 8),
     ]))
     story.append(cover_table)
-    story.append(Spacer(1, 18 * mm))
+    if is_client:
+        story.append(Spacer(1, 4 * mm))
+        for label, explanation in client_cover_readings(selected_result, comparison_results, selected_scenario, is_chinese):
+            story.append(Paragraph(f"<b>{_pdf_text(label, is_chinese)}</b>", styles["body"]))
+            story.append(Paragraph(_pdf_text(explanation, is_chinese), styles["body"]))
+    story.append(Spacer(1, (4 if is_client else 18) * mm))
 
     confidentiality = Table([[Paragraph(
         _text(
@@ -1013,25 +1142,20 @@ def build_pdf_report_bytes(
             f"From FY{start_year} to FY{end_year}, deterministic total wealth {wealth_direction} from {start_amount} to {end_amount}.",
             f"从 FY{start_year} 至 FY{end_year}，确定性总财富预计由 {start_amount}{wealth_direction}至 {end_amount}。",
         )
-    shortfall_rows = det_df.loc[det_df.get("unmet_shortfall", pd.Series(0, index=det_df.index)).astype(float) > 0.01] if not det_df.empty else pd.DataFrame()
-    shortfall_sentence = (
-        _text(is_chinese, "No deterministic spending shortfall is projected.", "确定性预测中未出现支出资金缺口。")
-        if shortfall_rows.empty
-        else _text(
-            is_chinese,
-            f"The first deterministic spending shortfall occurs in FY{int(shortfall_rows.iloc[0]['financial_year_end'])}.",
-            f"首次确定性支出资金缺口出现在 FY{int(shortfall_rows.iloc[0]['financial_year_end'])}。",
-        )
-    )
     outlook = _text(
         is_chinese,
-        f"{wealth_summary} The Monte Carlo success rate is {_percentage(success_rate)}, with final wealth centred around {_money(median_final)} and a P10-P90 range of {_money(p10_final)} to {_money(p90_final)}. {shortfall_sentence}",
-        f"{wealth_summary}蒙特卡洛成功率为 {_percentage(success_rate)}，期末财富中位数约为 {_money(median_final)}，P10-P90 区间为 {_money(p10_final)} 至 {_money(p90_final)}。{shortfall_sentence}",
+        f"{wealth_summary} The Monte Carlo success rate is {_percentage(success_rate)}, with final wealth centred around {_money(median_final)} and a P10-P90 range of {_money(p10_final)} to {_money(p90_final)}.",
+        f"{wealth_summary}蒙特卡洛成功率为 {_percentage(success_rate)}，期末财富中位数约为 {_money(median_final)}，P10-P90 区间为 {_money(p10_final)} 至 {_money(p90_final)}。",
     )
     story.append(Paragraph(_pdf_text(outlook, is_chinese), styles["body"]))
+    for label, explanation in _client_result_readings(selected_result, is_chinese):
+        story.append(Paragraph(label, styles["h2"]))
+        story.append(Paragraph(_pdf_text(explanation, is_chinese), styles["body"]))
 
     story.append(Paragraph(_text(is_chinese, "Key milestones", "关键节点"), styles["h1"]))
-    milestones = build_key_milestones(det_df, inputs, is_chinese=is_chinese)
+    milestones = build_key_milestones(
+        det_df, inputs, is_chinese=is_chinese, nominal_det_df=selected_result.get("nominal_det_df"),
+    )
     milestone_rows = [[
         Paragraph(_text(is_chinese, "Event", "事件"), styles["table_header"]),
         Paragraph(_text(is_chinese, "FY", "财年"), styles["table_header"]),

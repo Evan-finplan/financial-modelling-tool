@@ -148,6 +148,35 @@ def cashflow_change_drivers(breakdown, current_index, previous_index):
     return sorted(changes, key=lambda item: abs(item[1]), reverse=True)
 
 
+def cashflow_year_change(breakdown, current_index, previous_index):
+    """Return the change in plotted net cash flow and its largest components."""
+    groups = ("employment", "investment", "spending", "tax")
+    net_by_year = [
+        sum(sum(amounts.loc[idx] for _, amounts in breakdown[group]) for group in groups)
+        for idx in (current_index, previous_index)
+    ]
+    return net_by_year[0] - net_by_year[1], cashflow_change_drivers(breakdown, current_index, previous_index)[:2]
+
+
+def first_unfunded_year(det_df):
+    """Locate the first shortfall reportable to the cent in dollars of that year."""
+    if "unmet_shortfall" not in det_df:
+        return None
+    years = det_df.loc[det_df["unmet_shortfall"] >= 0.005, "financial_year_end"]
+    return None if years.empty else int(years.min())
+
+
+def latest_shared_wealth(selected_df, baseline_df):
+    """Compare year-end wealth at the latest financial year in both paths."""
+    selected = selected_df.set_index("financial_year_end")["total_wealth"]
+    baseline = baseline_df.set_index("financial_year_end")["total_wealth"]
+    shared_years = selected.index.intersection(baseline.index)
+    if shared_years.empty:
+        return None
+    year = int(shared_years.max())
+    return year, float(selected.at[year]), float(baseline.at[year])
+
+
 def summarise_deterministic_what_if(baseline_df, adjusted_df, baseline_inputs, adjusted_inputs):
     """Return the small set of client-facing comparison facts shown above the chart."""
     if baseline_df.empty or adjusted_df.empty:

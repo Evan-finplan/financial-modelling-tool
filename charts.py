@@ -531,7 +531,18 @@ def build_cashflow_breakdown(det_df, inputs):
     }
 
 
-def create_income_spending_cashflow_chart(det_df, inputs, title_text, *, breakdown=None):
+def cashflow_asset_funding_need(det_df, breakdown):
+    """Cash needed before withdrawals and property sales cover the year's bills."""
+    cashflow = sum(values for group in ("employment", "investment", "spending", "tax")
+                   for _, values in breakdown[group])
+    for column in ("cash_reserve_withdrawal", "non_super_withdrawal", "total_minimum_pension_drawdown",
+                   "total_extra_super_withdrawal", "residential_property_sale_proceeds"):
+        if column in det_df:
+            cashflow -= det_df[column].fillna(0)
+    return (-cashflow).clip(lower=0)
+
+
+def create_income_spending_cashflow_chart(det_df, inputs, title_text, *, breakdown=None, round_amounts=False):
     """Show household cash flow before allocations, including funding withdrawals."""
     years = det_df["financial_year_end"]
     if breakdown is None:
@@ -547,13 +558,33 @@ def create_income_spending_cashflow_chart(det_df, inputs, title_text, *, breakdo
     spending_label = _chart_text(inputs, "Spending", "支出")
     tax_label = _chart_text(inputs, "Taxation", "税款")
     net_label = _chart_text(inputs, "Net cash flow before allocation", "配置前净现金流")
+    need = cashflow_asset_funding_need(det_df, breakdown)
+    unfunded = det_df.get("unmet_shortfall", years * 0).fillna(0)
+
+    def hover_amount(value):
+        if round_amounts:
+            rounded = round_aud_to_ten_thousand(value)
+            if rounded == 0 and value > 0:
+                return _chart_text(inputs, "under $10,000", "不足 $10,000")
+            value = rounded
+        return f"${value:,.0f}" if value >= 0.5 or value == 0 else _chart_text(inputs, "under $1", "不足 $1")
+
+    funding_label = _chart_text(inputs, "Needed from assets or other funding", "需从资产或其他来源补足")
+    gap_label = _chart_text(inputs, "Bills still unpaid", "仍付不起的开支")
+    funding_text = [
+        f"<b>{funding_label}: {hover_amount(amount)}</b>"
+        + (f"<br>{gap_label}: {hover_amount(gap)}" if gap >= 0.005 else "")
+        for amount, gap in zip(need, unfunded)
+    ]
     fig = go.Figure([
         go.Bar(
             x=years,
             y=work_income,
             name=work_label,
             marker=dict(color="#4C78A8"),
-            hovertemplate=f"%{{x}}FY<br>{work_label}: $%{{y:,.0f}}<extra></extra>",
+            text=funding_text,
+            textposition="none",
+            hovertemplate=f"%{{text}}<br>{work_label}: $%{{y:,.0f}}<extra></extra>",
         ),
         go.Bar(
             x=years,

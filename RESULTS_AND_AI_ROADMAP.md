@@ -18,6 +18,7 @@ The client view prioritises three projection views:
    - Uses discrete points for retirement timing, current spending, retirement spending and net-after-inflation return changes.
    - Does not mutate the saved base inputs.
    - Shows adjusted final wealth, base final wealth and wealth at adjusted retirement in aligned comparison cards.
+   - For a named scenario, **Explain the plan comparison** shows both scenarios' year-end wealth and the signed difference at their last shared financial year. The comparison uses the saved scenario results before chart sensitivity adjustments.
 
 2. **Monte Carlo percentile paths**
    - Shows the P50 median path and the P10–P90 range.
@@ -30,6 +31,7 @@ The client view prioritises three projection views:
    - Spending includes living expenses, rental deficits and scheduled debt costs used by the cash solver. Rental interest is already included in net rent. Extra principal repayments from surplus appear under allocations.
    - Household cash taxes include employment tax and Medicare, Division 293, CGT top-ups, and applicable property and trust tax adjustments. Taxes booked inside Non-Super or Super accounts are outside this household cash-flow subtotal.
    - Expand **Check cash-flow detail by year** to review the components and trace the chart's pre-allocation balance to the post-allocation balance and modelled unfunded shortfall. The detail follows the selected present-value or future-value mode.
+   - The same panel identifies the first deterministic funding gap after available withdrawals, if it reaches a cent when rounded in dollars of that year. Pick a later year to see how much pre-allocation cash flow changed and which two cash-flow items contributed most.
 
 ## Local regression checks
 
@@ -118,9 +120,7 @@ Before using the output with a client, confirm:
 - deterministic and Monte Carlo results are shown in the intended present-value or future-value mode;
 - all client-facing explanations remain modelling information rather than personal financial advice.
 
-## Future AI capabilities
-
-AI features are intentionally deferred until the results data contract, privacy controls and advice boundaries are stable.
+## Results chat and AI roadmap
 
 ### Stage 1 — Structured explanations
 
@@ -133,19 +133,26 @@ The client results page includes on-demand English and Chinese explanations for 
 
 ### Stage 2 — Result-aware chatbot
 
+The chat preselects AI explanations and natural dialogue in Settings. Users explicitly activate sharing with **Enable AI** in the chat window. Natural dialogue sends the current question, up to three recent turns and relevant calculated facts. Users can restrict the sharing to standard labels and model figures by turning off natural dialogue. The assistant can read only results through a fixed lookup and has no access to files, source code, secrets or model-editing tools. Strategy answers propose household-specific comparisons and distinguish them from scenarios that have already been run. The app inserts verified amounts and displays the sources directly. Changing results, language or value display clears the conversation. If OpenAI is disabled, unavailable or the session limit is reached, supported questions still receive a local model answer.
+
 - Answer questions about the currently displayed result set.
+- Open the chat from any of the three main client charts or a selected cash-flow year. The current PDF export panel offers one report chat entry with a choice of retirement outlook or funding gaps.
+- For relevant questions, include curated Australian education from MoneySmart, ATO, AustralianSuper and Services Australia. The chat links to the original pages and separates public guidance from model results.
+- Compare two named financial years in the cash-flow projection, including non-adjacent years. The chat answers stand-alone percentile definitions and reports dates outside the projection locally.
+- Compare the active named plan with the client baseline on first funding gaps and ending wealth. For a shared financial year, compare net cash flow, funding gaps and simulated wealth percentiles. Simulation success rates are compared when the projection years match. Single-year questions can show median simulated wealth alongside annual cash flow. Matching displayed percentiles are explained using the model's underlying balances.
+- Explain the difference between year-end wealth and available cash using the projected home equity, cash, investment and Super balances, alongside any bills the model could not fund.
 - Compare the base plan with deterministic alternatives and saved scenarios.
 - Explain why a chart changed after an input changed.
 - Refuse to invent missing assumptions or calculate outside the modelling engine.
 - Keep clear boundaries between education, modelling assistance and regulated personal advice.
 
-### Stage 3 — Client report generation
+### Stage 3 — Explain the existing client report
 
-The PDF export can prepare English and Chinese copies together with a shared report reference, a summary of the selected assumptions and value basis, and model-based readings of the charts. Prepared files retain the results shown at export and remain available in the current session. Download both files for durable retention.
+The PDF export can prepare English and Chinese copies together with a shared report reference, a summary of the selected assumptions and value basis, and model-based readings. The written outlook includes the first deterministic funding gap, a year-over-year cash-flow change with its largest drivers, and a named-scenario wealth comparison when the client baseline is available. The cash-flow example uses the first funding-gap year if it has a prior projected year, otherwise the retirement spending transition or the last projected year. The written outlook is included even when no charts are selected. Prepared files retain the results shown at export and remain available in the current session. Download both files for durable retention.
 
-- Draft a client-friendly result narrative from approved model outputs.
-- Produce executive summaries, key assumptions, risks and next-review questions.
-- Preserve adviser-editable wording and require approval before export or sharing.
+- Explain the current report's outlook and funding-gap sections using calculated results.
+- Defer interpretation of historical PDFs. Their numbers and assumptions are snapshots of earlier runs.
+- Defer AI drafting of full bilingual reports while the report explanation workflow is evaluated.
 
 ### Stage 4 — Educational and advertising-content drafts
 
@@ -171,5 +178,13 @@ The PDF export can prepare English and Chinese copies together with a shared rep
 3. Add an optional external AI explanation service behind a feature flag.
 4. Evaluate explanation accuracy, privacy leakage and advice-boundary compliance.
 5. Add the result-aware chatbot.
-6. Add report generation.
+6. Verify chart and report explanations in client workflows.
 7. Add separately governed educational and advertising-content workflows.
+
+## Client interface scope
+
+Keep the three main charts in Client View and the detailed charts in Adviser View. The chat explains possible model changes. Clients and advisers apply those changes through the input controls.
+
+Clients can also preview and confirm isolated comparisons for a different retirement age or a one-off expense. The chat uses the selected scenario's exact inputs, keeps the original editable inputs and results, and offers an optional market comparison using the same Monte Carlo seed. The chat's settings show provider-reported token counts by question for local evaluation.
+
+The chat also answers common questions about Australian Super access in English and Chinese. It links directly to ATO guidance on ordinary access, limited early-release grounds and the Departing Australia superannuation payment (DASP). These standalone questions use published rules and can be answered with AI off. A projected withdrawal year reflects the model and does not determine a client's legal eligibility.
